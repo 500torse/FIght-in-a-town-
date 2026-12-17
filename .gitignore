@@ -1350,3 +1350,2038 @@ local function scanThreats(myRoot)
     end
     return best, cues
 end
+
+-- ---------------------------------------------------------------------------
+-- dodging
+-- ---------------------------------------------------------------------------
+
+local GLOBAL_DODGE_GAP = 0.12
+-- The weave grants i-frames for about a quarter second starting on the key
+-- press. Dodges are therefore aimed at the hit window, roughly 0.125s before
+-- it opens, which also absorbs a little latency.
+local WEAVE_TIME = 0.25
+local WEAVE_LOCK = 0.3
+local HIT_LEAD = WEAVE_TIME * 0.5
+
+-- The game dodges with Q (left), E (right) and F (back). Any mix of the
+-- three can be enabled. Normal hits alternate sides; lunges, finishers and
+-- grabs prefer the back dodge.
+local DODGE_DIRS = { "left", "right", "back" }
+local DODGE_DIR_WAYS = { left = 1, right = 2, back = 3 }
+local DODGE_WAY_KEYS = { [1] = VK.q, [2] = VK.e, [3] = VK.f }
+local dodgeCursor = 0
+
+local function enabledWays()
+    local out = {}
+    for i = 1, #DODGE_DIRS do
+        local name = DODGE_DIRS[i]
+        if CONFIG.directions[name] then
+            out[#out + 1] = DODGE_DIR_WAYS[name]
+        end
+    end
+    if #out == 0 then out[1] = 3 end
+    return out
+end
+
+local function cycleWay()
+    local ways = enabledWays()
+    dodgeCursor = dodgeCursor % #ways + 1
+    return ways[dodgeCursor]
+end
+
+local function sanitizeWay(way)
+    way = tonumber(way)
+    if way == 1 and CONFIG.directions.left then return 1 end
+    if way == 2 and CONFIG.directions.right then return 2 end
+    if way == 3 and CONFIG.directions.back then return 3 end
+    return cycleWay()
+end
+
+local function pickDodge(threat, way)
+    if CONFIG.fixedKey then
+        return CONFIG.customKey, 0
+    end
+    way = sanitizeWay(way)
+    return DODGE_WAY_KEYS[way] or VK.f, way
+end
+
+local function releaseCodeNow(code)
+    local list = S.pendingReleases
+    local found = false
+    for i = #list, 1, -1 do
+        if list[i].code == code then
+            table.remove(list, i)
+            found = true
+        end
+    end
+    if found then
+        pcall(function() keyrelease(code) end)
+    end
+end
+
+-- Press the dodge key. Timing is decided by the caller: packet/style windows
+-- and the animation estimate both queue through queueDodge below.
+local function dodgeNow(reason, threat, force, ignoreWeave, way)
+    if S.cleaned then return false end
+    if not S.running and not force then return false end
+    local now = tick()
+    if not force and now < S.cooldownUntil then return false end
+    if not ignoreWeave and now < S.weaveUntil then return false end
+
+    -- Packet callbacks can arrive between Heartbeats, so check the live
+    -- textbox state here instead of the cached S.typingNow flag.
+    if isTyping() then return false end
+    if CONFIG.onlyFocused and not gameFocused() then return false end
+
+    local code = pickDodge(threat, way)
+    local hold = math.max(CONFIG.holdMs, 50) / 1000
+    -- A forced cue can land while the previous defensive tap is still
+    -- held. End that tap first so the game sees a fresh key-down.
+    releaseCodeNow(code)
+    local okPress = pcall(function() return keypress(code) end)
+    if not okPress then
+        S.cooldownUntil = now + 0.25
+        if not S.pressFailLogged then
+            S.pressFailLogged = true
+            log("keypress unavailable - dodge key could not be sent")
+        end
+        return false
+    end
+    -- Frame-loop release instead of a sleeping thread per dodge.
+    S.pendingReleases[#S.pendingReleases + 1] = { code = code, at = now + hold }
+
+    S.weaveUntil = now + WEAVE_LOCK
+    S.lastDodgeAt = now
+    S.dodges = S.dodges + 1
+    S.lastReason = reason
+    S.lastThreat = threat and threat.name or "-"
+    S.status = string.format("dodged (%s) <- %s", reason, S.lastThreat)
+    S.reasonCounts[reason] = (S.reasonCounts[reason] or 0) + 1
+    if threat and threat.char then
+        S.lastFireAt[threat.char] = now
+    end
+
+    -- Console output from an executor is expensive; one line a second is
+    -- enough for a dodge that can fire several times a second.
+    if now - S.lastDodgeLog >= 1 then
+        S.lastDodgeLog = now
+        log(S.status)
+    end
+
+    if threat and threat.char then
+        -- The cooldown belongs to the attacker, not to the whole script.
+        -- Packet/timed dodges only suppress the animation fallback briefly
+        -- so the next combo window can still be scheduled.
+        local short = reason == "windup" or reason == "early"
+            or reason == "anim" or reason == "hit" or reason == "packet"
+        if reason == "pressure" or reason == "always" then
+            S.pressureAt[threat.char] = now
+        elseif short then
+            S.suppressed[threat.char] = now + math.min(CONFIG.cooldown, 0.12)
+        else
+            S.suppressed[threat.char] = now + CONFIG.cooldown
+        end
+        S.cooldownUntil = now + math.min(GLOBAL_DODGE_GAP, CONFIG.cooldown)
+    else
+        S.cooldownUntil = now + CONFIG.cooldown
+    end
+    for model, t in pairs(S.suppressed) do
+        if now >= t then S.suppressed[model] = nil end
+    end
+    for model, t in pairs(S.pressureAt) do
+        if now - t > 5 then S.pressureAt[model] = nil end
+    end
+    return true
+end
+
+local function refreshPendingChar(char)
+    local earliest = nil
+    for i = 1, #S.pending do
+        local entry = S.pending[i]
+        if entry.char == char and (not earliest or entry.at < earliest.at) then
+            earliest = entry
+        end
+    end
+    S.pendingByChar[char] = earliest
+end
+
+-- Queue a dodge for the hit window. Animation cues are one-shot per attacker
+-- (later scans refine the estimate); packet/style cues may add several windows
+-- so a full combo can be dodged.
+local function queueDodge(threat, at, reason, opts)
+    if not S.running then return false end
+    if not threat or not threat.char then return false end
+    opts = opts or {}
+    local now = tick()
+    at = tonumber(at) or now
+    if at < now then at = now end
+    if not opts.ignoreWeave and at < S.weaveUntil then
+        at = S.weaveUntil + 0.01
+    end
+    if at > now + 2.5 then at = now + 2.5 end
+
+    local last = S.lastFireAt[threat.char]
+    if not opts.force and not opts.series
+        and reason ~= "hit" and reason ~= "grab"
+        and last and now - last < 0.15 then
+        return false
+    end
+
+    for i = #S.pending, 1, -1 do
+        local entry = S.pending[i]
+        if entry.char == threat.char then
+            if opts.series then
+                if entry.series then
+                    if math.abs(entry.at - at) < 0.09 then return false end
+                else
+                    -- Native timing beats the animation estimate; replace it.
+                    table.remove(S.pending, i)
+                end
+            else
+                if entry.series then return false end
+                -- One fallback cue per attacker: refine it, never stack. A
+                -- guessed packet time is only a placeholder, so the first real
+                -- animation estimate replaces it even if it lands later.
+                if at < entry.at or (entry.guess and not opts.guess) then
+                    entry.at = at
+                    entry.reason = reason
+                    entry.threat = threat
+                    entry.force = opts.force == true
+                    entry.way = opts.way
+                    entry.guess = opts.guess == true
+                end
+                refreshPendingChar(threat.char)
+                return false
+            end
+        end
+    end
+
+    local entry = {
+        at = at,
+        reason = reason,
+        threat = threat,
+        char = threat.char,
+        force = opts.force == true,
+        ignoreWeave = opts.ignoreWeave == true,
+        series = opts.series == true,
+        way = opts.way,
+        guess = opts.guess == true,
+        postponed = 0,
+    }
+    S.pending[#S.pending + 1] = entry
+    refreshPendingChar(threat.char)
+    if #S.pending > 16 then
+        local removed = table.remove(S.pending, 1)
+        if removed then refreshPendingChar(removed.char) end
+    end
+    return true
+end
+
+local function processPending(now)
+    if not S.running then
+        S.pending = {}
+        S.pendingByChar = {}
+        return
+    end
+    for i = #S.pending, 1, -1 do
+        local entry = S.pending[i]
+        local drop = false
+        if now >= entry.at then
+            if now < S.weaveUntil and not entry.ignoreWeave then
+                entry.postponed = (entry.postponed or 0) + 1
+                if entry.postponed > 3 then
+                    drop = true
+                else
+                    entry.at = S.weaveUntil + 0.01
+                end
+            else
+                drop = true
+                local threat = entry.threat
+                local char = entry.char
+                local root = getRoot(char)
+                if root and root.Parent then
+                    local myRoot = getRoot(myChar())
+                    if myRoot then
+                        local dist = distXZ(root.Position, myRoot.Position)
+                        local aimed = facingPoint(root, myRoot.Position)
+                        -- Facing was already checked when the swing started; by
+                        -- the time the hitbox opens the attacker may have
+                        -- turned, so only use it to filter far-away swings.
+                        local okFacing = aimed or dist <= 6 or entry.series
+                            or entry.reason == "hit" or entry.reason == "grab"
+                        if dist <= CONFIG.range + 4 and okFacing then
+                            dodgeNow(entry.reason, {
+                                name = threat and threat.name or char.Name,
+                                char = char,
+                                root = root,
+                                dist = dist,
+                            }, entry.force, entry.ignoreWeave, entry.way)
+                        end
+                    end
+                end
+            end
+        elseif now > entry.at + 0.8 then
+            drop = true
+        end
+        if drop then
+            table.remove(S.pending, i)
+            refreshPendingChar(entry.char)
+        end
+    end
+
+    if now - (S.lastPacketCleanup or 0) > 2 then
+        S.lastPacketCleanup = now
+        for char, untilT in pairs(S.nativeCueUntil) do
+            if now >= untilT then S.nativeCueUntil[char] = nil end
+        end
+        for key, at in pairs(S.packetSeen) do
+            if now - at > 5 then S.packetSeen[key] = nil end
+        end
+    end
+end
+
+local function releasePending(now)
+    local list = S.pendingReleases
+    for i = #list, 1, -1 do
+        local item = list[i]
+        if now >= item.at then
+            pcall(function() keyrelease(item.code) end)
+            table.remove(list, i)
+        end
+    end
+end
+
+-- Filled in by the movement section below; panic uses them to leave the
+-- character in a clean state.
+local stopFly
+local releaseSprint
+local restoreNoClip
+local restoreWalkSpeed
+local restoreJumpPower
+
+local function panic()
+    S.panic = true
+    S.autoOn = false
+    S.running = false
+    releaseAllKeys()
+    if stopFly then stopFly() end
+    if releaseSprint then releaseSprint() end
+    if restoreNoClip then restoreNoClip() end
+    if restoreWalkSpeed then restoreWalkSpeed() end
+    if restoreJumpPower then restoreJumpPower() end
+    for _, id in ipairs({
+        "fitd_on", "fitd_stamina", "fitd_climb", "fitd_ijump",
+        "fitd_noclip", "fitd_speed_on", "fitd_jump_on", "fitd_fly",
+    }) do
+        setValue(id, false)
+    end
+    S.status = "panic - off"
+    log("panic - auto dodge and movement off")
+end
+
+local function threatReason(threat)
+    if threat.windup then return "windup" end
+    if threat.armSpeed >= CONFIG.armThreshold then return "swing" end
+    if threat.earlyArm then return "early" end
+    if threat.animGuess then return "anim" end
+    if threat.flagged then return "flag" end
+    if threat.closing then return "lunge" end
+    if threat.always then return "always" end
+    if threat.pressure then return "pressure" end
+    return nil
+end
+
+local function combatTick(now)
+    if now - lastScan < SCAN_INTERVAL then return end
+    lastScan = now
+
+    local char = myChar()
+    local root = getRoot(char)
+    if not root then
+        S.status = "no character"
+        return
+    end
+    if S.myHealth and S.myHealth <= 0 then return end
+
+    local _, cues = scanThreats(root)
+    if not cues or #cues == 0 then
+        if S.running and S.status ~= "watching" then
+            S.status = "watching"
+        end
+        return
+    end
+
+    if not S.running then return end
+
+    local instant = CONFIG.earlyMode <= 1
+    for i = 1, #cues do
+        local threat = cues[i]
+        if threat.dist <= CONFIG.range then
+            local reason = threatReason(threat)
+            if reason then
+                if instant then
+                    -- Instant keeps the legacy prediction: tap on the cue,
+                    -- even if the previous weave is still inside its i-frames.
+                    dodgeNow(reason, threat, CONFIG.earlyMode >= 3, true)
+                elseif reason == "always" or reason == "pressure" then
+                    -- The close-range guard is weave-safe: it follows its own
+                    -- slow cadence and must never stack inside one weave.
+                    dodgeNow(reason, threat)
+                elseif now >= (S.nativeCueUntil[threat.char] or 0) then
+                    -- Timed / Every Hit: key press lands with the hitbox.
+                    -- The weave only lasts WEAVE_TIME, so the press is pulled
+                    -- back by half of it (plus ping). Otherwise a dodge based
+                    -- on an animation estimate starts as the punch connects
+                    -- and its i-frames miss the hit entirely.
+                    local way = nil
+                    if threat.closing and CONFIG.directions.back then
+                        way = 3
+                    end
+                    local at = threat.impactAt - (HIT_LEAD + pingSeconds())
+                    queueDodge(threat, at, reason, {
+                        force = CONFIG.earlyMode >= 3,
+                        way = way,
+                    })
+                end
+            end
+        end
+    end
+end
+
+local lastHealthCheck = 0
+
+local function healthTick(now)
+    if now - lastHealthCheck < 0.05 then return end
+    lastHealthCheck = now
+
+    local char = myChar()
+    local hum = getHumanoid(char)
+    if not hum then return end
+    local ok, hp = pcall(function() return hum.Health end)
+    if not ok or hp == nil then return end
+
+    -- Dying is not a hit to dodge away from; reset so a respawn does not look
+    -- like a damage spike to the next check.
+    if hp <= 0 then
+        S.myHealth = hp
+        return
+    end
+
+    local damaged = S.myHealth ~= nil and hp < S.myHealth - 0.5
+    S.myHealth = hp
+
+    if damaged and CONFIG.reactOnHit and S.running then
+        local root = getRoot(char)
+        if root then
+            scanThreats(root)
+            local near = S.nearest
+            if near and near.dist <= CONFIG.range + 3 then
+                dodgeNow("hit", { name = near.name }, true)
+            end
+        end
+    end
+end
+
+-- ---------------------------------------------------------------------------
+-- movement / defense features
+-- ---------------------------------------------------------------------------
+
+local STAMINA_WORDS = { "stamina", "stam", "energy", "endurance" }
+local STAMINA_MAX_NAMES = {
+    "MaxStamina", "StaminaMax", "MaxEnergy", "EnergyMax",
+    "MaxEndurance", "EnduranceMax", "Max", "Maximum",
+}
+local GRAB_WORDS = { "grab", "hold", "grip", "carry", "attach", "grabhold" }
+
+local function isStaminaName(name)
+    local low = string.lower(tostring(name))
+    for i = 1, #STAMINA_WORDS do
+        if string.find(low, STAMINA_WORDS[i], 1, true) then
+            return true
+        end
+    end
+    return false
+end
+
+local function maxStaminaFor(value)
+    local parent = value.Parent
+    if not parent then return nil end
+    for i = 1, #STAMINA_MAX_NAMES do
+        local other = parent:FindFirstChild(STAMINA_MAX_NAMES[i])
+        if other and (other:IsA("NumberValue") or other:IsA("IntValue")) then
+            local ok, num = pcall(function() return other.Value end)
+            if ok and type(num) == "number" and num > 0 then
+                return num
+            end
+        end
+    end
+    return nil
+end
+
+local function freezeStaminaValue(value)
+    local ok, current = pcall(function() return value.Value end)
+    if not ok or type(current) ~= "number" then return end
+    local max = maxStaminaFor(value)
+    local observed = S.staminaMax[value]
+    if max then
+        observed = max
+    elseif not observed or current > observed then
+        observed = current
+    end
+    S.staminaMax[value] = observed
+    if observed and current < observed then
+        pcall(function() value.Value = observed end)
+    end
+end
+
+local function freezeStaminaAttribute(holder, key, current)
+    local max = nil
+    for i = 1, #STAMINA_MAX_NAMES do
+        local other = holder:GetAttribute(STAMINA_MAX_NAMES[i])
+        if type(other) == "number" and other > 0 then
+            max = other
+            break
+        end
+    end
+    local id = tostring(holder) .. "|" .. tostring(key)
+    local observed = S.staminaMax[id]
+    if max then
+        observed = max
+    elseif not observed or current > observed then
+        observed = current
+    end
+    S.staminaMax[id] = observed
+    if observed and current < observed then
+        pcall(function() holder:SetAttribute(key, observed) end)
+    end
+end
+
+local function staminaTick(now)
+    if now - S.lastStaminaScan < 0.25 then return end
+    S.lastStaminaScan = now
+
+    local char = myChar()
+    local hum = getHumanoid(char)
+    local attrHolders = { LP, char, hum }
+    for i = 1, #attrHolders do
+        local holder = attrHolders[i]
+        if holder then
+            local okAttrs, attrs = pcall(function() return holder:GetAttributes() end)
+            if okAttrs and type(attrs) == "table" then
+                for key, value in pairs(attrs) do
+                    if type(value) == "number" and isStaminaName(key) then
+                        freezeStaminaAttribute(holder, key, value)
+                    end
+                end
+            end
+        end
+    end
+
+    -- Only scan the character and PlayerGui; PlayerScripts can hold hundreds
+    -- of instances and no game state.
+    local descHolders = { char, LP:FindFirstChild("PlayerGui") }
+    for i = 1, #descHolders do
+        local holder = descHolders[i]
+        if holder then
+            local okDesc, desc = pcall(function() return holder:GetDescendants() end)
+            if okDesc and type(desc) == "table" then
+                for d = 1, #desc do
+                    local obj = desc[d]
+                    if (obj:IsA("NumberValue") or obj:IsA("IntValue")) and isStaminaName(obj.Name) then
+                        freezeStaminaValue(obj)
+                    end
+                end
+            end
+        end
+    end
+end
+
+local function ensureSprint()
+    if S.sprintHeld then
+        if not S.focusedNow or S.typingNow then
+            pcall(function() keyrelease(VK.shift) end)
+            S.sprintHeld = false
+        end
+        return
+    end
+    if not S.focusedNow or S.typingNow then return end
+    local ok = pcall(function() keypress(VK.shift) end)
+    if ok then S.sprintHeld = true end
+end
+
+releaseSprint = function()
+    if not S.sprintHeld then return end
+    pcall(function() keyrelease(VK.shift) end)
+    S.sprintHeld = false
+end
+
+local function applyWalkSpeed()
+    local hum = getHumanoid(myChar())
+    if not hum then return end
+    if S.baseWalkSpeed == nil then
+        S.baseWalkSpeed = hum.WalkSpeed
+    end
+    if hum.WalkSpeed ~= CONFIG.walkSpeed then
+        pcall(function() hum.WalkSpeed = CONFIG.walkSpeed end)
+    end
+end
+
+restoreWalkSpeed = function()
+    if S.baseWalkSpeed == nil then return end
+    local hum = getHumanoid(myChar())
+    if hum then
+        pcall(function() hum.WalkSpeed = S.baseWalkSpeed end)
+    end
+    S.baseWalkSpeed = nil
+end
+
+local function applyJumpPower()
+    local hum = getHumanoid(myChar())
+    if not hum then return end
+    if S.baseJumpPower == nil then
+        S.baseJumpPower = hum.JumpPower
+        S.baseUseJumpPower = hum.UseJumpPower
+    end
+    pcall(function() hum.UseJumpPower = true end)
+    if hum.JumpPower ~= CONFIG.jumpPower then
+        pcall(function() hum.JumpPower = CONFIG.jumpPower end)
+    end
+end
+
+restoreJumpPower = function()
+    if S.baseJumpPower == nil then return end
+    local hum = getHumanoid(myChar())
+    if hum then
+        pcall(function() hum.JumpPower = S.baseJumpPower end)
+        if S.baseUseJumpPower ~= nil then
+            pcall(function() hum.UseJumpPower = S.baseUseJumpPower end)
+        end
+    end
+    S.baseJumpPower = nil
+    S.baseUseJumpPower = nil
+end
+
+local function applyNoClip(now)
+    -- GetDescendants on a full avatar is the most expensive part of this
+    -- script; 5 scans a second is plenty for parts added by tools/accessories.
+    if S.lastNoclipScan ~= 0 and now - S.lastNoclipScan < 0.2 then return end
+    S.lastNoclipScan = now
+
+    local char = myChar()
+    if not char then return end
+    local ok, desc = pcall(function() return char:GetDescendants() end)
+    if not ok or type(desc) ~= "table" then return end
+    for i = 1, #desc do
+        local obj = desc[i]
+        if obj:IsA("BasePart") then
+            if S.noclipSaved[obj] == nil then
+                S.noclipSaved[obj] = obj.CanCollide
+            end
+            if obj.CanCollide then
+                pcall(function() obj.CanCollide = false end)
+            end
+        end
+    end
+end
+
+restoreNoClip = function()
+    if next(S.noclipSaved) == nil then return end
+    for part, value in pairs(S.noclipSaved) do
+        if part and part.Parent then
+            pcall(function() part.CanCollide = value end)
+        end
+    end
+    S.noclipSaved = {}
+end
+
+local function infiniteJumpTick()
+    local down = isKeyDown(VK.space)
+    if S.typingNow then
+        S.spaceDown = down
+        return
+    end
+    if CONFIG.infJump and down and not S.spaceDown and not S.flyActive then
+        local char = myChar()
+        local hum = getHumanoid(char)
+        local root = getRoot(char)
+        if hum and root then
+            local power = hum.JumpPower or 50
+            if power < 50 then power = 50 end
+            local okState, state = pcall(function() return hum:GetState() end)
+            local grounded = okState and state ~= Enum.HumanoidStateType.Freefall
+                and state ~= Enum.HumanoidStateType.Jumping
+            if grounded then
+                pcall(function() hum.Jump = true end)
+            else
+                local vel = root.AssemblyLinearVelocity
+                pcall(function()
+                    root.AssemblyLinearVelocity = Vector3.new(vel.X, math.max(vel.Y, power), vel.Z)
+                end)
+            end
+        end
+    end
+    S.spaceDown = down
+end
+
+local function getWallHit(char, root)
+    local cam = workspace.CurrentCamera
+    local dir = cam and cam.CFrame.LookVector or root.CFrame.LookVector
+    dir = Vector3.new(dir.X, 0, dir.Z)
+    if dir.Magnitude < 0.01 then return nil end
+    dir = dir.Unit
+
+    -- Matcha has no RaycastParams constructor. Workspace:Raycast accepts nil
+    -- params, so filter our own character out of the result instead.
+    local ok, result = pcall(function()
+        return workspace:Raycast(root.Position, dir * 4.5)
+    end)
+    if not ok or not result or not result.Instance then return nil end
+
+    local hit = result.Instance
+    local okSelf, mine = pcall(function() return hit:IsDescendantOf(char) end)
+    if okSelf and mine then return nil end
+    local okPart, isPart = pcall(function() return hit:IsA("BasePart") end)
+    if not okPart or not isPart then return nil end
+
+    local okModel, model = pcall(function() return hit:FindFirstAncestorOfClass("Model") end)
+    if okModel and model then
+        local okPlayer, pl = pcall(function() return Players:GetPlayerFromCharacter(model) end)
+        if okPlayer and pl then return nil end
+    end
+    return result, dir
+end
+
+local function climbTick()
+    if S.flyActive then return end
+    if not (isKeyDown(VK.space) or isKeyDown(VK.w)) then return end
+    local char = myChar()
+    local root = getRoot(char)
+    if not char or not root then return end
+    local hit, dir = getWallHit(char, root)
+    if not hit then return end
+
+    local vel = root.AssemblyLinearVelocity
+    pcall(function()
+        root.AssemblyLinearVelocity = Vector3.new(dir.X * 6, math.max(vel.Y, 26), dir.Z * 6)
+    end)
+end
+
+local function ensureFly()
+    local char = myChar()
+    local root = getRoot(char)
+    local hum = getHumanoid(char)
+    if not char or not root or not hum then
+        stopFly()
+        return
+    end
+    if S.flyActive and S.flyChar == char then return end
+
+    stopFly()
+    S.flyChar = char
+    pcall(function() hum.PlatformStand = true end)
+    -- Matcha cannot Instance.new, so there is no BodyVelocity/BodyGyro here.
+    -- updateFlyVelocity writes AssemblyLinearVelocity directly each frame.
+    S.flyActive = true
+end
+
+stopFly = function()
+    S.flyChar = nil
+    if S.flyActive then
+        local hum = getHumanoid(myChar())
+        if hum then
+            pcall(function() hum.PlatformStand = false end)
+            pcall(function() hum:ChangeState(Enum.HumanoidStateType.GettingUp) end)
+        end
+    end
+    S.flyActive = false
+end
+
+local function updateFlyVelocity()
+    if not S.flyActive then return end
+    local char = myChar()
+    local root = getRoot(char)
+    if not char or not root or S.flyChar ~= char then
+        ensureFly()
+        return
+    end
+    local cam = workspace.CurrentCamera
+    if not cam then return end
+
+    if S.typingNow then
+        pcall(function() root.AssemblyLinearVelocity = Vector3.new(0, 0, 0) end)
+        return
+    end
+
+    local move = Vector3.new(0, 0, 0)
+    if isKeyDown(VK.w) then move = move + cam.CFrame.LookVector end
+    if isKeyDown(VK.s) then move = move - cam.CFrame.LookVector end
+    if isKeyDown(VK.d) then move = move + cam.CFrame.RightVector end
+    if isKeyDown(VK.a) then move = move - cam.CFrame.RightVector end
+    if isKeyDown(VK.space) then move = move + Vector3.new(0, 1, 0) end
+    if isKeyDown(VK.ctrl) then move = move - Vector3.new(0, 1, 0) end
+    if move.Magnitude > 0 then
+        move = move.Unit * CONFIG.flySpeed
+    end
+    pcall(function()
+        root.AssemblyLinearVelocity = move
+    end)
+end
+
+local function antiRagdollTick(now)
+    if S.flyActive then return end
+    if now - S.lastRagdollCheck < 0.1 then return end
+    S.lastRagdollCheck = now
+
+    local hum = getHumanoid(myChar())
+    if not hum then return end
+    pcall(function() hum:SetStateEnabled(Enum.HumanoidStateType.Physics, false) end)
+    pcall(function() hum:SetStateEnabled(Enum.HumanoidStateType.PlatformStanding, false) end)
+    if hum.PlatformStand then
+        pcall(function() hum.PlatformStand = false end)
+    end
+    local ok, state = pcall(function() return hum:GetState() end)
+    if ok and (state == Enum.HumanoidStateType.Physics
+        or state == Enum.HumanoidStateType.PlatformStanding
+        or state == Enum.HumanoidStateType.FallingDown) then
+        pcall(function() hum:ChangeState(Enum.HumanoidStateType.GettingUp) end)
+    end
+end
+
+local function antiGrabBreakTick(now)
+    if S.flyActive then return end
+    if now - S.lastGrabBreak < 0.1 then return end
+    S.lastGrabBreak = now
+
+    local char = myChar()
+    local hum = getHumanoid(char)
+    local root = getRoot(char)
+    if not char or not hum or not root then return end
+    if hum.Sit then return end
+
+    local grabbed = hum.PlatformStand == true
+    local okState, state = pcall(function() return hum:GetState() end)
+    if okState and (state == Enum.HumanoidStateType.Physics
+        or state == Enum.HumanoidStateType.PlatformStanding) then
+        grabbed = true
+    end
+
+    local okDesc, desc = pcall(function() return char:GetDescendants() end)
+    if okDesc and type(desc) == "table" then
+        for i = 1, #desc do
+            local obj = desc[i]
+            if obj:IsA("Weld") or obj:IsA("WeldConstraint") or obj:IsA("Motor6D") then
+                local p0, p1 = obj.Part0, obj.Part1
+                if p0 and p1 and (not p0:IsDescendantOf(char) or not p1:IsDescendantOf(char)) then
+                    grabbed = true
+                    pcall(function() obj:Destroy() end)
+                end
+            elseif obj:IsA("AlignPosition") or obj:IsA("AlignOrientation")
+                or obj:IsA("BodyPosition") or obj:IsA("BodyVelocity")
+                or obj:IsA("BodyGyro") or obj:IsA("RopeConstraint")
+                or obj:IsA("BallSocketConstraint") then
+                local low = string.lower(obj.Name)
+                for w = 1, #GRAB_WORDS do
+                    if string.find(low, GRAB_WORDS[w], 1, true) then
+                        grabbed = true
+                        pcall(function() obj:Destroy() end)
+                        break
+                    end
+                end
+            end
+        end
+    end
+
+    if not grabbed then return end
+    pcall(function() hum.PlatformStand = false end)
+    pcall(function() hum:ChangeState(Enum.HumanoidStateType.GettingUp) end)
+    pcall(function() root.Anchored = false end)
+    pcall(function() root.AssemblyLinearVelocity = Vector3.new(0, 0, 0) end)
+
+    if now - S.lastGrabEscape >= 0.5 and not S.typingNow then
+        S.lastGrabEscape = now
+        local code = pickDodge(nil)
+        pcall(function() keypress(code) end)
+        S.pendingReleases[#S.pendingReleases + 1] = { code = code, at = now + 0.12 }
+    end
+    S.status = "anti-grab escape"
+end
+
+local function characterChanged(char)
+    if S.lastChar == char then return end
+    S.lastChar = char
+    S.noclipSaved = {}
+    S.baseWalkSpeed = nil
+    S.baseJumpPower = nil
+    S.baseUseJumpPower = nil
+    S.staminaMax = {}
+    S.spaceDown = false
+    S.myHealth = nil
+    S.lastNoclipScan = 0
+    S.lastGrabEscape = 0
+    S.pending = {}
+    S.pendingByChar = {}
+    S.lastFireAt = {}
+    S.weaveUntil = 0
+    stopFly()
+    if releaseSprint then releaseSprint() end
+end
+
+local function movementTick(now)
+    if CONFIG.fly then
+        ensureFly()
+    else
+        stopFly()
+    end
+    if CONFIG.stamina then
+        ensureSprint()
+        staminaTick(now)
+    else
+        releaseSprint()
+    end
+    if CONFIG.noclip then
+        applyNoClip(now)
+    else
+        restoreNoClip()
+    end
+    if CONFIG.speedOn then
+        applyWalkSpeed()
+    else
+        restoreWalkSpeed()
+    end
+    if CONFIG.jumpOn then
+        applyJumpPower()
+    else
+        restoreJumpPower()
+    end
+    infiniteJumpTick()
+    if CONFIG.antiRagdoll then antiRagdollTick(now) end
+    if CONFIG.antiGrab then antiGrabBreakTick(now) end
+end
+
+local function physicsTick()
+    if S.flyActive then
+        updateFlyVelocity()
+    elseif CONFIG.climb and not S.typingNow then
+        climbTick()
+    end
+end
+
+-- ---------------------------------------------------------------------------
+-- game packet hooks (CombatSwung / GrabTried)
+-- ---------------------------------------------------------------------------
+
+local function getCRC()
+    if S.cleaned then return nil end
+    if S.crc then return S.crc end
+    if not CAN_REQUIRE_INSTANCES then
+        -- Matcha: getgc's cached scan fills this in. Keeping the call here
+        -- means the controller is still discovered even after the packet
+        -- layer stopped retrying (packets found, entity map not yet).
+        if type(getgc) == "function" then
+            local found = gcDiscover()
+            if found and found.crc then S.crc = found.crc end
+        end
+        return S.crc
+    end
+    local now = tick()
+    -- Do not re-run the PlayerScripts lookup + require on every packet while
+    -- the controller is still loading (or absent in this game).
+    if now < S.crcNextTry then return nil end
+
+    local ps = LP:FindFirstChild("PlayerScripts")
+    local client = ps and ps:FindFirstChild("Client")
+    local ctl = client and client:FindFirstChild("Controllers")
+    local crc = ctl and ctl:FindFirstChild("CharacterReplicationController")
+    if not crc then
+        S.crcNextTry = now + 2
+        return nil
+    end
+    local ok, mod = pcall(require, crc)
+    if ok and type(mod) == "table" then
+        S.crc = mod
+        return mod
+    end
+    S.crcNextTry = now + 5
+    return nil
+end
+
+local function moduleCall(fn, mod, arg)
+    local ok, value = pcall(fn, arg)
+    if ok and value ~= nil then return true, value end
+    local ok2, value2 = pcall(function() return fn(mod, arg) end)
+    if ok2 and value2 ~= nil then return true, value2 end
+    return ok, value
+end
+
+local function entityModel(id)
+    local crc = getCRC()
+    if crc and type(crc.getModel) == "function" then
+        local ok, model = moduleCall(crc.getModel, crc, id)
+        if ok and model then return model end
+    end
+    return nil
+end
+
+local function localEntityId()
+    local crc = getCRC()
+    if crc and type(crc.getLocal) == "function" then
+        local ok, data = moduleCall(crc.getLocal, crc)
+        if ok then
+            if type(data) == "table" then return data.id end
+            return data
+        end
+    end
+    return nil
+end
+
+local function nearestPlayerThreat(maxDist)
+    local myRoot = getRoot(myChar())
+    if not myRoot then return nil end
+    local best = nil
+    local ok, list = pcall(function() return Players:GetPlayers() end)
+    if not ok or type(list) ~= "table" then return nil end
+    for i = 1, #list do
+        local pl = list[i]
+        if pl ~= LP then
+            local char = pl.Character
+            local root = getRoot(char)
+            if root then
+                local dist = distXZ(root.Position, myRoot.Position)
+                if dist <= maxDist and (not best or dist < best.dist) then
+                    best = {
+                        name = pl.Name,
+                        char = char,
+                        root = root,
+                        dist = dist,
+                        pos = root.Position,
+                    }
+                end
+            end
+        end
+    end
+    return best
+end
+
+local function isFacingMe(root)
+    local myRoot = getRoot(myChar())
+    if not root or not myRoot then return false end
+    return facingPoint(root, myRoot.Position)
+end
+
+local function threatFromEntity(id, maxDist)
+    local myCharNow = myChar()
+    local myRoot = getRoot(myCharNow)
+    if not myRoot then return nil end
+    local model = entityModel(id)
+    if model then
+        -- A packet about our own attack is never a threat; do not fall back
+        -- to "nearest player" when the id resolves to us.
+        if model == myCharNow then return nil end
+        local root = getRoot(model)
+        if root then
+            local dist = distXZ(root.Position, myRoot.Position)
+            if dist <= maxDist then
+                return {
+                    name = model.Name,
+                    char = model,
+                    root = root,
+                    dist = dist,
+                    pos = root.Position,
+                }
+            end
+            -- The packet names a real model that is simply too far away.
+            -- Do not substitute a different nearby player.
+            return nil
+        end
+    end
+    return nearestPlayerThreat(maxDist)
+end
+
+local function packetDuplicate(key, window)
+    local now = tick()
+    local last = S.packetSeen[key]
+    S.packetSeen[key] = now
+    return last ~= nil and now - last < (window or 0.08)
+end
+
+-- Attacks that are always best dodged backwards, from the reference script's
+-- per-style overrides. Street Fighter's 4th M1 and 2nd heavy corner the player,
+-- and Martial Artist's 2nd heavy is a committed lunge.
+local STYLE_BACK_OVERRIDES = {
+    ["Street Fighter"] = { M1 = { [4] = true }, Heavy = { [2] = true } },
+    ["Martial Artist"] = { Heavy = { [2] = true } },
+}
+
+-- These styles have known safe moves; the knock-away distance on their tables
+-- is not a reliable "must go back" signal.
+local STYLE_KNOWN = {
+    ["Basic"] = true,
+    ["Martial Artist"] = true,
+    ["Skilled Fighter"] = true,
+    ["Peak A Boo"] = true,
+    ["Street Fighter"] = true,
+    ["Kung Fu"] = true,
+}
+
+-- Normal hits alternate left/right, like the reference auto-dodge. A lunge,
+-- finisher or strong knock-away from the style table goes backwards.
+local function nativeWay(threat, kindName, index)
+    local styles = S.styles
+    local way = nil
+    local entry, styleName = styleEntryFor(threat)
+    local name = styleName or (entry and styles and styles.Default)
+
+    local overrides = name and STYLE_BACK_OVERRIDES[name]
+    local byKind = overrides and overrides[kindName]
+    if byKind and byKind[index] then way = 3 end
+
+    if not way and name and styles and type(styles.moveOf) == "function" then
+        local ok, mov = pcall(styles.moveOf, name, kindName, index)
+        if ok and type(mov) == "table" then
+            if mov.lunge or mov.finish then
+                way = 3
+            elseif not STYLE_KNOWN[name] and mov.knock
+                and mov.knock.way == "Away"
+                and (tonumber(mov.knock.distance) or 0) >= 3 then
+                way = 3
+            end
+        end
+    end
+    if not way then
+        way = (index % 2 == 1) and 1 or 2
+    end
+    return sanitizeWay(way)
+end
+
+-- Schedule every active window in the swing. The key is pressed HIT_LEAD
+-- before the window opens, so the weave i-frames cover the hitbox instead of
+-- expiring during the wind-up.
+local function scheduleCombat(threat, kind, index)
+    if not threat then return 0 end
+    local now = tick()
+    local kindName = kind == 2 and "Heavy" or "M1"
+    local idx = math.floor(tonumber(index) or 1)
+    if idx < 1 then idx = 1 end
+    local starts = nativeWindows(threat, kindName, idx)
+    local way = nativeWay(threat, kindName, idx)
+    local lead = HIT_LEAD + pingSeconds()
+    local force = CONFIG.earlyMode >= 3
+    local count = 0
+
+    if #starts > 0 then
+        for i = 1, #starts do
+            if queueDodge(threat, now + starts[i] - lead, "packet", {
+                series = true,
+                force = force,
+                way = way,
+            }) then
+                count = count + 1
+            end
+        end
+    else
+        -- No style table: the swing packet is sent at the start of the clip.
+        -- Light hits connect around 0.25s, heavies a bit later; 0.12s leaves
+        -- the i-frames over the normal hit window. This is only a placeholder:
+        -- the animation scan can replace it with its own measured estimate.
+        local delay = kind == 2 and 0.22 or 0.12
+        if queueDodge(threat, now + delay, "packet", {
+            force = force,
+            way = way,
+            guess = true,
+        }) then
+            count = 1
+        end
+    end
+
+    if count > 0 and #starts > 0 then
+        -- Native timing is better than the animation estimate; keep the
+        -- fallback scanner out of this attacker's way for a moment. A guessed
+        -- packet time does not get this lock, so the animation can correct it.
+        S.nativeCueUntil[threat.char] = now + 1.2
+    end
+    return count
+end
+
+local function scheduleGrab(threat, kind)
+    local now = tick()
+    local window = kind == 2 and 0.199 or 0.2
+    local at = now + math.max(0.02, window - HIT_LEAD - pingSeconds())
+    local way = CONFIG.directions.back and 3 or nil
+    S.grabDodgeUntil = now + 0.3
+    if not S.running then
+        -- Anti Grab is independent of the auto-dodge toggle.
+        dodgeNow("grab", threat, true, true, way)
+        return
+    end
+    queueDodge(threat, at, "grab", { force = true, way = way })
+end
+
+local function onCombatSwung(dat)
+    if not CONFIG.packetDodge or not S.running then return end
+    if type(dat) ~= "table" then return end
+    -- Do not consume the packet while input is unavailable: the follow-up
+    -- swing after chat/focus returns should still dodge.
+    if isTyping() then return end
+    if CONFIG.onlyFocused and not gameFocused() then return end
+    local id = dat.entity or dat.id
+    if id == nil then return end
+    local myId = localEntityId()
+    if myId ~= nil and tostring(id) == tostring(myId) then return end
+
+    local kind = tonumber(dat.kind) or 1
+    local index = tonumber(dat.index) or 1
+    local dupKey = tostring(id) .. ":" .. tostring(kind) .. ":"
+        .. tostring(index) .. ":" .. tostring(dat.pitch)
+    if packetDuplicate(dupKey, 0.08) then return end
+
+    local threat = threatFromEntity(id, CONFIG.range + 3)
+    if not threat or threat.dist > CONFIG.range + 3 then return end
+    -- A swing right next to you is a threat even if the attacker is facing
+    -- away; farther swings only count when they are actually aimed at you.
+    if not isFacingMe(threat.root) and threat.dist > 5 then return end
+
+    if CONFIG.earlyMode <= 1 then
+        dodgeNow("packet", threat)
+    else
+        scheduleCombat(threat, kind, index)
+    end
+end
+
+local function onGrabTried(dat)
+    if not CONFIG.antiGrab then return end
+    if type(dat) ~= "table" then return end
+    if isTyping() then return end
+    if CONFIG.onlyFocused and not gameFocused() then return end
+    local now = tick()
+    if now < S.grabDodgeUntil then return end
+
+    local id = dat.id or dat.entity
+    if id == nil then return end
+    local myId = localEntityId()
+    if myId ~= nil and tostring(id) == tostring(myId) then return end
+    local model = entityModel(id)
+    if model and model == myChar() then return end
+    if packetDuplicate("grab:" .. tostring(id), 0.1) then return end
+
+    local maxDist = CONFIG.range + (dat.kind == 2 and 6 or 3)
+    local threat = threatFromEntity(id, maxDist)
+    if not threat or threat.dist > maxDist then return end
+    if not isFacingMe(threat.root) and threat.dist > 4 then return end
+
+    scheduleGrab(threat, tonumber(dat.kind) or 1)
+end
+
+local function waitChild(parent, name, timeout)
+    if not parent then return nil end
+    local ok, child = pcall(function() return parent:WaitForChild(name, timeout) end)
+    if ok then return child end
+    return nil
+end
+
+-- Packet modules are third-party code; a malformed payload must not kill the
+-- listener thread. Errors are rate-limited instead of printed every event.
+local function safePacketListener(fn)
+    return function(...)
+        local ok, err = pcall(fn, ...)
+        if not ok then
+            logThrottled("packet handler error: " .. tostring(err))
+        end
+    end
+end
+
+local function hookSignal(signal, handler)
+    if signal == nil then return nil end
+    local listen = nil
+    pcall(function() listen = signal.listen end)
+    if type(listen) ~= "function" then return nil end
+    local ok, conn = pcall(function() return signal:listen(handler) end)
+    if ok and conn ~= nil then return conn end
+    return nil
+end
+
+local function hookPackets()
+    local mod = S.packets
+    if mod then
+        if not S.combatHooked then
+            local conn = hookSignal(mod.CombatSwung, safePacketListener(onCombatSwung))
+            if conn then
+                S.packetConnections[#S.packetConnections + 1] = conn
+                S.combatHooked = true
+            end
+        end
+        if not S.grabHooked then
+            local conn = hookSignal(mod.GrabTried, safePacketListener(onGrabTried))
+            if conn then
+                S.packetConnections[#S.packetConnections + 1] = conn
+                S.grabHooked = true
+            end
+        end
+    end
+
+    if (S.combatHooked or S.grabHooked) and not S.packetReady then
+        S.packetReady = true
+        log(string.format("packet hooks: %d via %s (combat %s, grab %s)",
+            #S.packetConnections, tostring(S.packetSource or "?"),
+            tostring(S.combatHooked), tostring(S.grabHooked)))
+    end
+    return S.packetReady
+end
+
+-- Normal executors can require the game's own modules.
+local function tryRequireNative()
+    local shared = waitChild(ReplicatedStorage, "Shared", 4)
+    if not shared then return false end
+    if not S.packets then
+        local pkt = waitChild(shared, "Packets", 4)
+        if pkt then
+            local ok, mod = pcall(require, pkt)
+            if ok and type(mod) == "table" then
+                S.packets = mod
+                S.packetSource = "require"
+            end
+        end
+    end
+    if not S.styles then
+        local sty = waitChild(shared, "Styles", 2)
+        if sty then
+            local ok, mod = pcall(require, sty)
+            if ok and type(mod) == "table" then
+                S.styles = mod
+            end
+        end
+    end
+    if not S.playerData then
+        local pdt = waitChild(shared, "PlayerData", 2)
+        if pdt then
+            local ok, mod = pcall(require, pdt)
+            if ok and type(mod) == "table" then
+                S.playerData = mod
+            end
+        end
+    end
+    return S.packets ~= nil
+end
+
+-- Matcha: require(Instance) is blocked, so find the same tables through getgc.
+local function tryGCNative()
+    local found = gcDiscover()
+    if not found then return false end
+    if found.packets then
+        S.packets = found.packets
+        S.packetSource = "getgc"
+    end
+    if found.styles then S.styles = found.styles end
+    if found.playerData then S.playerData = found.playerData end
+    if found.crc then S.crc = found.crc end
+    return S.packets ~= nil
+end
+
+local function initPackets()
+    if S.cleaned then return true end
+    S.packetAttempts = S.packetAttempts + 1
+    if S.packetReady then return true end
+
+    if CAN_REQUIRE_INSTANCES then
+        pcall(tryRequireNative)
+    else
+        pcall(tryGCNative)
+    end
+    -- If require was blocked or the modules were not in ReplicatedStorage,
+    -- the object heap is still worth a try (this is the primary path on
+    -- Matcha).
+    if type(getgc) == "function" and (not S.packets or not S.styles) then
+        pcall(tryGCNative)
+    end
+
+    local ready = hookPackets()
+    if not ready and not CAN_REQUIRE_INSTANCES and type(getgc) ~= "function" then
+        S.packetDisabled = true
+    end
+    return ready
+end
+
+task.spawn(function()
+    if not CAN_REQUIRE_INSTANCES then
+        log("packet require disabled on " .. tostring(executorName or "this executor")
+            .. " - trying getgc")
+    end
+    -- Yield once so a late ReplicatedStorage cannot stall the main script
+    -- (tab creation and the frame loops) behind WaitForChild.
+    task.wait(0.1)
+    for attempt = 1, 12 do
+        if S.cleaned then break end
+        local ok = pcall(initPackets)
+        if ok and S.packetReady then break end
+        if S.packetDisabled then break end
+        task.wait(attempt <= 3 and 2 or 8)
+    end
+    if not S.packetReady then
+        log("game modules not found - dodge uses animation timing")
+    end
+    -- Pre-warm the controller module; packet callbacks can arrive at any
+    -- time and should not pay for the first lookup.
+    for _ = 1, 20 do
+        if getCRC() then break end
+        if S.gcScans and S.gcScans >= 6 and not S.crc then break end
+        task.wait(0.5)
+    end
+end)
+
+-- ---------------------------------------------------------------------------
+-- HUD + threat ESP
+-- ---------------------------------------------------------------------------
+
+local lastHudKey = nil
+
+local function hideHud()
+    lastHudKey = nil
+    local d = Overlay.hud
+    if d and d.Visible then d.Visible = false end
+end
+
+local function drawHUD()
+    local d = Overlay.hud
+    if not d then return end
+    if not CONFIG.showHud then
+        hideHud()
+        return
+    end
+
+    local state = S.running and "ON" or "OFF"
+    local near = "-"
+    if S.nearest then
+        near = string.format("%s %.0f%s", S.nearest.name, S.nearest.dist,
+            S.nearest.armed and "*" or "")
+    end
+    local pkt
+    if not CONFIG.packetDodge then
+        pkt = "off"
+    elseif S.packetReady then
+        pkt = tostring(#S.packetConnections)
+    elseif S.packetDisabled then
+        pkt = "n/a"
+    else
+        pkt = "..."
+    end
+    local modeName = "?"
+    if CONFIG.earlyMode == 0 then modeName = "off"
+    elseif CONFIG.earlyMode == 1 then modeName = "instant"
+    elseif CONFIG.earlyMode == 2 then modeName = "timed"
+    elseif CONFIG.earlyMode >= 3 then modeName = "every" end
+    local queue = ""
+    if #S.pending > 0 then
+        queue = string.format(" | q %d", #S.pending)
+    end
+    local txt = string.format("FITD %s | dodges %d | %s | pkt %s%s | near %s | last %s (%s)",
+        state, S.dodges, modeName, pkt, queue, near, S.lastReason, S.lastThreat)
+    local key = string.format("%s|%.3f,%.3f,%.3f|%.3f",
+        txt, S.hudColor.R, S.hudColor.G, S.hudColor.B, S.hudAlpha)
+
+    if key ~= lastHudKey then
+        lastHudKey = key
+        d.Text = txt
+        d.Position = Vector2.new(24, 24)
+        d.FontSize = 14
+        d.Color = S.hudColor
+        d.Transparency = 1 - S.hudAlpha
+    end
+    if not d.Visible then d.Visible = true end
+end
+
+local lastThreatKey = nil
+
+local function hideThreat()
+    if lastThreatKey == nil then return end
+    if Overlay.threatBox then Overlay.threatBox.Visible = false end
+    if Overlay.threatText then Overlay.threatText.Visible = false end
+    lastThreatKey = nil
+end
+
+local function drawThreat()
+    local box = Overlay.threatBox
+    local text = Overlay.threatText
+    if not box or not text then return end
+
+    local nearest = S.nearest
+    if not CONFIG.showThreat or not nearest or not nearest.root or not nearest.root.Parent then
+        hideThreat()
+        return
+    end
+
+    local myRoot = S.myRoot
+    if not myRoot or myRoot.Parent == nil then
+        myRoot = getRoot(myChar())
+        S.myRoot = myRoot
+    end
+    if not myRoot then
+        hideThreat()
+        return
+    end
+
+    local pos = nearest.root.Position
+    if not pos then
+        hideThreat()
+        return
+    end
+
+    local dist = distXZ(pos, myRoot.Position)
+    if dist > CONFIG.range + 6 then
+        hideThreat()
+        return
+    end
+
+    if not WorldToScreen then
+        hideThreat()
+        return
+    end
+    local okScreen, sp, on = pcall(WorldToScreen, pos)
+    if not okScreen or not on or not sp then
+        hideThreat()
+        return
+    end
+
+    local size = math.clamp(2600 / math.max(dist, 1), 44, 320)
+    local inRange = dist <= CONFIG.range
+    local armed = nearest.armed == true
+    local brightness = inRange and (armed and 1 or 0.8) or 0.55
+    local color = Color3.new(
+        S.espColor.R * brightness,
+        S.espColor.G * brightness,
+        S.espColor.B * brightness)
+    local thickness = armed and 3 or 2
+
+    local key = string.format("%d|%d|%d|%s|%s|%s|%.3f,%.3f,%.3f|%.3f|%s|%d",
+        math.floor(sp.X), math.floor(sp.Y), math.floor(size),
+        nearest.name or "?", tostring(inRange), tostring(armed),
+        color.R, color.G, color.B, S.espAlpha,
+        tostring(CONFIG.showName), thickness)
+
+    if key ~= lastThreatKey then
+        lastThreatKey = key
+
+        box.Position = Vector2.new(sp.X - size / 2, sp.Y - size / 2)
+        box.Size = Vector2.new(size, size)
+        box.Color = color
+        box.Thickness = thickness
+        box.Transparency = 1 - S.espAlpha
+        box.Visible = true
+
+        if CONFIG.showName then
+            text.Text = string.format("%s [%.0f]%s", nearest.name or "?", dist, armed and " *" or "")
+            text.Position = Vector2.new(sp.X - size / 2, sp.Y - size / 2 - 18)
+            text.Color = color
+            text.Transparency = 1 - S.espAlpha
+            text.Visible = true
+        else
+            text.Visible = false
+        end
+    end
+end
+
+local function drawAll()
+    if not Overlay.ready then return end
+    if CONFIG.showHud then drawHUD() else hideHud() end
+    if CONFIG.showThreat then drawThreat() else hideThreat() end
+end
+
+-- ---------------------------------------------------------------------------
+-- widget values + config persistence
+-- ---------------------------------------------------------------------------
+
+local function readWidgets()
+    CONFIG.directions.left = getValue("fitd_dir_left", DEFAULTS.dirLeft) == true
+    CONFIG.directions.right = getValue("fitd_dir_right", DEFAULTS.dirRight) == true
+    CONFIG.directions.back = getValue("fitd_dir_back", DEFAULTS.dirBack) == true
+    CONFIG.fixedKey = getValue("fitd_fixed", DEFAULTS.fixedKey) == true
+
+    local key = getValue("fitd_key", DEFAULTS.key)
+    CONFIG.customKey = key == 0 and VK.q or key == 1 and VK.e or VK.f
+
+    CONFIG.earlyMode = readEarlyMode(getValue("fitd_early", DEFAULTS.early))
+
+    CONFIG.range = widgetNumber("fitd_range", DEFAULTS.range, 4, 20)
+    CONFIG.armThreshold = widgetNumber("fitd_arm", DEFAULTS.arm, 10, 60)
+    CONFIG.lungeSpeed = widgetNumber("fitd_lunge", DEFAULTS.lunge, 10, 60)
+    CONFIG.cooldown = widgetNumber("fitd_cd", DEFAULTS.cooldown, 0.2, 3.0)
+    CONFIG.holdMs = widgetNumber("fitd_hold", DEFAULTS.hold, 50, 300)
+    CONFIG.onlyFocused = getValue("fitd_focus", DEFAULTS.focus) == true
+    CONFIG.useAttributes = getValue("fitd_attrs", DEFAULTS.attrs) == true
+    CONFIG.reactOnHit = getValue("fitd_hit", DEFAULTS.hit) == true
+    CONFIG.packetDodge = getValue("fitd_packet", DEFAULTS.packet) == true
+    CONFIG.showThreat = getValue("fitd_esp", DEFAULTS.esp) == true
+    CONFIG.showName = getValue("fitd_esp_name", DEFAULTS.espName) == true
+    CONFIG.showHud = getValue("fitd_hud", DEFAULTS.hud) == true
+
+    CONFIG.antiGrab = getValue("fitd_grab", DEFAULTS.antiGrab) == true
+    CONFIG.antiRagdoll = getValue("fitd_ragdoll", DEFAULTS.antiRagdoll) == true
+    CONFIG.stamina = getValue("fitd_stamina", DEFAULTS.stamina) == true
+    CONFIG.climb = getValue("fitd_climb", DEFAULTS.climb) == true
+    CONFIG.infJump = getValue("fitd_ijump", DEFAULTS.infJump) == true
+    CONFIG.noclip = getValue("fitd_noclip", DEFAULTS.noclip) == true
+    CONFIG.speedOn = getValue("fitd_speed_on", DEFAULTS.speedOn) == true
+    CONFIG.walkSpeed = widgetNumber("fitd_speed", DEFAULTS.speed, 16, 120)
+    CONFIG.jumpOn = getValue("fitd_jump_on", DEFAULTS.jumpOn) == true
+    CONFIG.jumpPower = widgetNumber("fitd_jump", DEFAULTS.jump, 50, 250)
+    CONFIG.fly = getValue("fitd_fly", DEFAULTS.fly) == true
+    CONFIG.flySpeed = widgetNumber("fitd_flyspeed", DEFAULTS.flySpeed, 20, 200)
+end
+
+local function syncToggle()
+    local value = getValue("fitd_on", S.autoOn) == true
+    if S.lastToggle == nil then
+        S.autoOn = value
+    elseif value ~= S.lastToggle then
+        S.autoOn = value
+    end
+    S.lastToggle = value
+end
+
+-- Kept so older builds (and anything reading fitd.json) can still tell what
+-- the dodge setup looks like. The real settings are `directions`/`fixedKey`.
+local function legacyDirection()
+    local d = CONFIG.directions
+    if CONFIG.fixedKey then return "key" end
+    if d.left and d.right and not d.back then return "alternate" end
+    if d.back and not d.left and not d.right then return "back" end
+    return "multi"
+end
+
+local function currentConfig()
+    return {
+        version = CONFIG_VERSION,
+        enabled = S.autoOn,
+        onlyFocused = CONFIG.onlyFocused,
+        range = CONFIG.range,
+        armThreshold = CONFIG.armThreshold,
+        lungeSpeed = CONFIG.lungeSpeed,
+        cooldown = CONFIG.cooldown,
+        holdMs = CONFIG.holdMs,
+        earlyDodge = CONFIG.earlyMode,
+        directions = {
+            left = CONFIG.directions.left,
+            right = CONFIG.directions.right,
+            back = CONFIG.directions.back,
+        },
+        fixedKey = CONFIG.fixedKey,
+        direction = legacyDirection(),
+        customKey = CONFIG.customKey,
+        useAttributes = CONFIG.useAttributes,
+        reactOnHit = CONFIG.reactOnHit,
+        packetDodge = CONFIG.packetDodge,
+        showThreat = CONFIG.showThreat,
+        showName = CONFIG.showName,
+        showHud = CONFIG.showHud,
+        espColor = { S.espColor.R, S.espColor.G, S.espColor.B, S.espAlpha },
+        hudColor = { S.hudColor.R, S.hudColor.G, S.hudColor.B, S.hudAlpha },
+
+        antiGrab = CONFIG.antiGrab,
+        antiRagdoll = CONFIG.antiRagdoll,
+        infiniteStamina = CONFIG.stamina,
+        infiniteClimb = CONFIG.climb,
+        infiniteJump = CONFIG.infJump,
+        noClip = CONFIG.noclip,
+        speedBoost = CONFIG.speedOn,
+        walkSpeed = CONFIG.walkSpeed,
+        highJump = CONFIG.jumpOn,
+        jumpPower = CONFIG.jumpPower,
+        fly = CONFIG.fly,
+        flySpeed = CONFIG.flySpeed,
+    }
+end
+
+local function saveConfig()
+    if not writefile then return end
+    -- Don't write before the tab has applied the loaded/migrated values,
+    -- otherwise stale widget values get saved with the new version tag.
+    if not S.widgetsSynced then return end
+    local ok, json = pcall(function()
+        return HttpService:JSONEncode(currentConfig())
+    end)
+    if not ok or type(json) ~= "string" then return end
+    if json == S.lastConfigJson then return end
+    S.lastConfigJson = json
+    -- Disk writes from RenderStepped can hitch a frame; hand the tiny file
+    -- write to a task thread instead.
+    task.spawn(function()
+        pcall(function() writefile(CONFIG_PATH, json) end)
+    end)
+end
+
+local function resetSettings()
+    setValue("fitd_on", FACTORY.on)
+    setValue("fitd_dir_left", FACTORY.dirLeft)
+    setValue("fitd_dir_right", FACTORY.dirRight)
+    setValue("fitd_dir_back", FACTORY.dirBack)
+    setValue("fitd_fixed", FACTORY.fixedKey)
+    setValue("fitd_key", FACTORY.key)
+    setValue("fitd_early", FACTORY.early)
+    setValue("fitd_range", FACTORY.range)
+    setValue("fitd_arm", FACTORY.arm)
+    setValue("fitd_lunge", FACTORY.lunge)
+    setValue("fitd_cd", FACTORY.cooldown)
+    setValue("fitd_hold", FACTORY.hold)
+    setValue("fitd_focus", FACTORY.focus)
+    setValue("fitd_attrs", FACTORY.attrs)
+    setValue("fitd_hit", FACTORY.hit)
+    setValue("fitd_packet", FACTORY.packet)
+    setValue("fitd_esp", FACTORY.esp)
+    setValue("fitd_esp_name", FACTORY.espName)
+    setValue("fitd_hud", FACTORY.hud)
+    setValue("fitd_esp_col", Color3.new(FACTORY.espColor[1], FACTORY.espColor[2], FACTORY.espColor[3]))
+    setValue("fitd_hud_col", Color3.new(FACTORY.hudColor[1], FACTORY.hudColor[2], FACTORY.hudColor[3]))
+
+    setValue("fitd_grab", FACTORY.antiGrab)
+    setValue("fitd_ragdoll", FACTORY.antiRagdoll)
+    setValue("fitd_stamina", FACTORY.stamina)
+    setValue("fitd_climb", FACTORY.climb)
+    setValue("fitd_ijump", FACTORY.infJump)
+    setValue("fitd_noclip", FACTORY.noclip)
+    setValue("fitd_speed_on", FACTORY.speedOn)
+    setValue("fitd_speed", FACTORY.speed)
+    setValue("fitd_jump_on", FACTORY.jumpOn)
+    setValue("fitd_jump", FACTORY.jump)
+    setValue("fitd_fly", FACTORY.fly)
+    setValue("fitd_flyspeed", FACTORY.flySpeed)
+
+    stopFly()
+    releaseSprint()
+    restoreNoClip()
+    restoreWalkSpeed()
+    restoreJumpPower()
+
+    CONFIG.packetDodge = FACTORY.packet
+    CONFIG.antiGrab = FACTORY.antiGrab
+    CONFIG.antiRagdoll = FACTORY.antiRagdoll
+    CONFIG.stamina = FACTORY.stamina
+    CONFIG.climb = FACTORY.climb
+    CONFIG.infJump = FACTORY.infJump
+    CONFIG.noclip = FACTORY.noclip
+    CONFIG.speedOn = FACTORY.speedOn
+    CONFIG.walkSpeed = FACTORY.speed
+    CONFIG.jumpOn = FACTORY.jumpOn
+    CONFIG.jumpPower = FACTORY.jump
+    CONFIG.fly = FACTORY.fly
+    CONFIG.flySpeed = FACTORY.flySpeed
+
+    S.espColor = Color3.new(FACTORY.espColor[1], FACTORY.espColor[2], FACTORY.espColor[3])
+    S.espAlpha = FACTORY.espColor[4]
+    S.hudColor = Color3.new(FACTORY.hudColor[1], FACTORY.hudColor[2], FACTORY.hudColor[3])
+    S.hudAlpha = FACTORY.hudColor[4]
+    S.autoOn = FACTORY.on
+    S.lastToggle = FACTORY.on
+    S.panic = false
+end
+
+-- ---------------------------------------------------------------------------
+-- hotkeys (F5 toggle, F6 panic)
+-- ---------------------------------------------------------------------------
+
+local f5Down = false
+local f6Down = false
+
+local function pollHotkeys()
+    if not iskeypressed then return end
+    if S.typingNow then
+        -- Chat has focus: swallow edges so closing chat does not toggle.
+        f5Down = isKeyDown(VK.f5)
+        f6Down = isKeyDown(VK.f6)
+        return
+    end
+
+    local ok5, down5 = pcall(iskeypressed, VK.f5)
+    down5 = ok5 and down5 == true
+    if down5 and not f5Down then
+        S.autoOn = not S.autoOn
+        S.panic = false
+        setValue("fitd_on", S.autoOn)
+        log("auto dodge " .. (S.autoOn and "ON" or "OFF"))
+    end
+    f5Down = down5
+
+    local ok6, down6 = pcall(iskeypressed, VK.f6)
+    down6 = ok6 and down6 == true
+    if down6 and not f6Down then
+        panic()
+    end
+    f6Down = down6
+end
+
+-- ---------------------------------------------------------------------------
+-- frame loop
+-- ---------------------------------------------------------------------------
+
+local function logicTick(now)
+    S.typingNow = isTyping()
+    S.focusedNow = gameFocused()
+    releasePending(now)
+
+    local char = myChar()
+    characterChanged(char)
+    S.myRoot = getRoot(char)
+
+    -- Widgets are polled at 10 Hz instead of 60 Hz. Every read is a pcall
+    -- into the UI layer; dragging sliders used to multiply that cost.
+    if not S.widgetsSynced or now - S.lastWidgetRead >= 0.1 then
+        S.lastWidgetRead = now
+        readWidgets()
+        syncToggle()
+    end
+    pollHotkeys()
+
+    if S.autoOn and S.panic then
+        S.panic = false
+    end
+
+    local enabled = S.autoOn and not S.panic
+    local wasRunning = S.running
+    S.running = enabled
+    if wasRunning and not enabled then
+        releaseAllKeys()
+    end
+
+    -- Fire queued impact dodges even while the scanner is in its 20 ms gap.
+    processPending(now)
+
+    if enabled or CONFIG.showThreat or CONFIG.showHud then
+        combatTick(now)
+    end
+    -- Keep health tracking current even while auto-dodge is off, so turning
+    -- it back on does not fake a "hit" dodge from stale health.
+    healthTick(now)
+    movementTick(now)
+
+    if now - S.lastSave >= 1 then
+        S.lastSave = now
+        saveConfig()
+    end
+end
+
+-- Drawing is the only thing that belongs on RenderStepped. Combat scanning,
+-- widget polling and movement run on Heartbeat so a heavy scan cannot push a
+-- frame late.
+local function drawFrame()
+    if not Overlay.ready then return end
+    drawAll()
+end
+
+-- ---------------------------------------------------------------------------
+-- Matcha tab
+-- ---------------------------------------------------------------------------
+
+pcall(function()
+    UI.RemoveTab(TAB_NAME)
+end)
+
+local function buildTab(tab)
+    local dodge = tab:Section("Auto Dodge", "Left")
+    dodge:Toggle("fitd_on", "Auto Dodge", DEFAULTS.on)
+    dodge:Tip("F5 also toggles this")
+    dodge:Toggle("fitd_dir_left", "Dodge Left", DEFAULTS.dirLeft)
+    dodge:Toggle("fitd_dir_right", "Dodge Right", DEFAULTS.dirRight)
+    dodge:Toggle("fitd_dir_back", "Dodge Back", DEFAULTS.dirBack)
+    dodge:Tip("Enable any combination - dodges cycle through the checked directions")
+    dodge:Tip("Left = Q, Right = E, Back = F")
+    dodge:Toggle("fitd_fixed", "Always Use Fixed Key", DEFAULTS.fixedKey)
+    dodge:Combo("fitd_key", "Fixed Dodge Key", { "Q", "E", "F" }, DEFAULTS.key)
+    dodge:Tip("Only used when Always Use Fixed Key is on")
+    dodge:Combo("fitd_early", "Dodge Timing", { "Off", "Instant", "Timed", "Every Hit" }, DEFAULTS.early)
+    dodge:Tip("Timed presses just before the hit window so the i-frames cover the punch")
+    dodge:Tip("Every Hit also taps while a player is close, between attacks")
+    dodge:Tip("Off and Instant keep the old predictive tap on the attack cue")
+    dodge:SliderInt("fitd_range", "Range (studs)", 4, 20, DEFAULTS.range)
+    dodge:SliderInt("fitd_arm", "Swing Sensitivity", 10, 60, DEFAULTS.arm)
+    dodge:Tip("Lower = dodges earlier (reads arm animation speed)")
+    dodge:SliderInt("fitd_lunge", "Lunge Sensitivity", 10, 60, DEFAULTS.lunge)
+    dodge:SliderFloat("fitd_cd", "Cooldown (s)", 0.2, 3.0, DEFAULTS.cooldown, "%.2f")
+    dodge:Tip("Per attacker - you can still dodge a second opponent")
+    dodge:SliderInt("fitd_hold", "Key Hold (ms)", 50, 300, DEFAULTS.hold)
+    dodge:Toggle("fitd_focus", "Only When Focused", DEFAULTS.focus)
+    dodge:Toggle("fitd_attrs", "Attribute Detection", DEFAULTS.attrs)
+    dodge:Toggle("fitd_hit", "React on Hit", DEFAULTS.hit)
+    dodge:Toggle("fitd_packet", "Packet Dodge", DEFAULTS.packet)
+    if CAN_REQUIRE_INSTANCES then
+        dodge:Tip("Reads the game's swing packets and style hit windows")
+    else
+        dodge:Tip("Searches the game's own packet tables with getgc")
+    end
+    dodge:Button("Test Dodge Key", function()
+        dodgeNow("test", nil, true, true)
+    end)
+
+    local defense = tab:Section("Defense", "Left")
+    defense:Toggle("fitd_grab", "Anti Grab", DEFAULTS.antiGrab)
+    defense:Tip("Dodges grabs the moment they are attempted")
+    defense:Toggle("fitd_ragdoll", "Anti Ragdoll", DEFAULTS.antiRagdoll)
+    defense:Tip("Cancels knockdown and ragdoll states")
+
+    local esp = tab:Section("ESP & HUD", "Right")
+    esp:Toggle("fitd_esp", "Threat ESP", DEFAULTS.esp)
+    esp:ColorPicker("fitd_esp_col",
+        DEFAULTS.espColor[1], DEFAULTS.espColor[2], DEFAULTS.espColor[3], DEFAULTS.espColor[4],
+        function(color, alpha)
+            S.espColor = color
+            S.espAlpha = math.clamp(alpha or 1, 0, 1)
+        end)
+    esp:Toggle("fitd_esp_name", "ESP Name", DEFAULTS.espName)
+    esp:Toggle("fitd_hud", "Status HUD", DEFAULTS.hud)
+    esp:ColorPicker("fitd_hud_col",
+        DEFAULTS.hudColor[1], DEFAULTS.hudColor[2], DEFAULTS.hudColor[3], DEFAULTS.hudColor[4],
+        function(color, alpha)
+            S.hudColor = color
+            S.hudAlpha = math.clamp(alpha or 1, 0, 1)
+        end)
+    esp:Spacing()
+    esp:Button("Panic - Stop & Release Keys", panic)
+    esp:Button("Reset Settings", resetSettings)
+    esp:Button("Unload Script", function()
+        task.spawn(function()
+            task.wait(0.1)
+            if S.cleanup then S.cleanup() end
+        end)
+    end)
+    esp:Spacing()
+    esp:Text("F6 panics. * = armed threat. Left / right / back dodge keys: Q / E / F.")
+
+    local move = tab:Section("Movement & Fun", "Right")
+    move:Toggle("fitd_stamina", "Infinite Stamina", DEFAULTS.stamina)
+    move:Tip("Holds Sprint and freezes stamina values if present")
+    move:Toggle("fitd_climb", "Infinite Climb", DEFAULTS.climb)
+    move:Tip("Hold Space or W against a wall")
+    move:Toggle("fitd_ijump", "Infinite Jump", DEFAULTS.infJump)
+    move:Tip("Press Space again in the air")
+    move:Toggle("fitd_noclip", "No Clip", DEFAULTS.noclip)
+    move:Tip("Walk through walls - you can fall through the floor")
+    move:Toggle("fitd_speed_on", "Speed Boost", DEFAULTS.speedOn)
+    move:SliderInt("fitd_speed", "Walk Speed", 16, 120, DEFAULTS.speed)
+    move:Toggle("fitd_jump_on", "High Jump", DEFAULTS.jumpOn)
+    move:SliderInt("fitd_jump", "Jump Power", 50, 250, DEFAULTS.jump)
+    move:Toggle("fitd_fly", "Fly", DEFAULTS.fly)
+    move:SliderInt("fitd_flyspeed", "Fly Speed", 20, 200, DEFAULTS.flySpeed)
+    move:Tip("WASD to move, Space up, Left Ctrl down")
+
+    if not S.widgetsSynced then
+        S.widgetsSynced = true
+        if savedVersion < 3 then
+            -- Matcha can keep widget values between runs; make sure the
+            -- upgraded reaction settings actually reach the sliders.
+            setValue("fitd_arm", DEFAULTS.arm)
+            setValue("fitd_lunge", DEFAULTS.lunge)
+            setValue("fitd_cd", DEFAULTS.cooldown)
+        end
+    end
+end
+
+local tabOK, tabErr = pcall(UI.AddTab, TAB_NAME, function(tab)
+    -- Matcha runs this callback every frame inside its own render loop. A
+    -- widget error escaping from here would unwind into the menu renderer,
+    -- so keep the whole build inside pcall.
+    local ok, err = pcall(buildTab, tab)
+    if not ok then
+        logThrottled("tab error: " .. tostring(err))
+    end
+end)
+
+if not tabOK then
+    log("tab error: " .. tostring(tabErr))
+end
+
+if Drawing then
+    local ok, err = pcall(initDrawing)
+    if not ok then
+        log("overlay disabled: " .. tostring(err))
+    end
+end
+
+S.connections[#S.connections + 1] = RunService.RenderStepped:Connect(function()
+    local ok, err = pcall(drawFrame)
+    if not ok then
+        logThrottled("draw error: " .. tostring(err))
+    end
+end)
+
+S.connections[#S.connections + 1] = RunService.Heartbeat:Connect(function()
+    local ok, err = pcall(logicTick, tick())
+    if not ok then
+        logThrottled("logic error: " .. tostring(err))
+    end
+    local ok2, err2 = pcall(physicsTick)
+    if not ok2 then
+        logThrottled("physics error: " .. tostring(err2))
+    end
+end)
+
+S.cleanup = function()
+    S.cleaned = true
+    for _, connection in ipairs(S.connections) do
+        pcall(function()
+            connection:Disconnect()
+        end)
+    end
+    S.connections = {}
+
+    for _, connection in ipairs(S.packetConnections) do
+        pcall(function() connection:disconnect() end)
+        pcall(function() connection:Disconnect() end)
+    end
+    S.packetConnections = {}
+    S.packets = nil
+    S.packetReady = false
+    S.packetDisabled = false
+    S.packetSource = nil
+    S.combatHooked = false
+    S.grabHooked = false
+    S.styles = nil
+    S.playerData = nil
+    S.crc = nil
+    S.styleCache = {}
+    S.pending = {}
+    S.pendingByChar = {}
+    S.nativeCueUntil = {}
+    S.packetSeen = {}
+    S.gcResult = nil
+    S.gcSnapshot = nil
+    S.gcScans = 0
+    S.gcScanAt = 0
+    S.gcComplete = false
+    S.weaveUntil = 0
+    S.pendingReleases = {}
+
+    for _, ac in pairs(animConns) do
+        pcall(function() ac.conn:Disconnect() end)
+        pcall(function() ac.conn:disconnect() end)
+    end
+    animConns = {}
+    charCache = {}
+
+    pcall(readWidgets)
+    pcall(syncToggle)
+    pcall(saveConfig)
+    releaseAllKeys()
+    stopFly()
+    releaseSprint()
+    restoreNoClip()
+    restoreWalkSpeed()
+    restoreJumpPower()
+
+    pcall(function()
+        UI.RemoveTab(TAB_NAME)
+    end)
+
+    for _, d in ipairs(Overlay.drawings) do
+        pcall(function() d.Visible = false end)
+        pcall(function() d:Destroy() end)
+        pcall(function() d:Remove() end)
+    end
+    Overlay.drawings = {}
+    Overlay.ready = false
+
+    if _G.__FITD == S then
+        pcall(function() _G.__FITD_LOADED = nil end)
+        _G.__FITD = nil
+    end
+    S.running = false
+    S.autoOn = false
+end
+
+_G.__FITD = S
+log("loaded - tab: " .. TAB_NAME)
