@@ -1,14 +1,1352 @@
-# A fast, small, safe, gradually typed embeddable scripting language derived from Lua
-#
-# https://github.com/luau-lang/luau
-# https://luau.org/
+-- fight in a town - auto dodge + threat ESP
+-- Matcha LuaVM. All settings live in the "fight in a town" tab.
+-- Based on the UnicornHub FITD auto-dodge script.
+-- v1.7 - impact timing: dodges are scheduled for the hit window instead of
+--        the start of the wind-up, so the game's short i-frames actually cover
+--        the punch. Reads the game's CombatSwung/GrabTried packets and style
+--        windows when available; otherwise estimates the impact from the
+--        attack animation length. "Every Hit" adds a close-range tap guard.
+-- v1.6 - every-hit guard: an "Always" early-dodge mode keeps tapping while
+--        a hostile is in range, attack signals can override the defensive
+--        tap cooldown, and the minimum key hold is long enough to register
+--        on low-FPS clients. v1.5 - early dodge: reacts to attack wind-up
+--        animations and the first frames of an arm swing, with an optional
+--        aggressive close-range pre-dodge. v1.4 - multi-direction dodge:
+--        enable any mix of left/right/back and the script cycles through the
+--        enabled ones. Optional fixed-key mode.
+-- v1.3 - Matcha crash hardening: no Instance.new (fly uses velocity only),
+--        no RaycastParams.new, game-module require disabled on Matcha, tab
+--        render wrapped in pcall. v1.2: widget polling throttled, logic moved
+--        off RenderStepped, swing detection uses arm pose speed, per-threat
+--        dodge cooldowns, no per-dodge console spam.
 
-# Code coverage
-coverage.out
+local Players = game:GetService("Players")
+local RunService = game:GetService("RunService")
+local HttpService = game:GetService("HttpService")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local UserInputService = game:GetService("UserInputService")
 
-# Profiling
-profile.out
-profile.svg
+local LP = Players.LocalPlayer
+local TAB_NAME = "fight in a town"
+local CONFIG_PATH = "fitd.json"
 
-# Time trace
-trace.json
+-- Matcha's require() only loads .lua/.luau files by path. Passing a game
+-- ModuleScript to it is invalid and has been reported to take the executor
+-- down, so the packet layer finds the game's own tables through getgc there.
+-- Normal executors still require the modules directly. The movement scan and
+-- hit reaction work without either path.
+local executorName = nil
+pcall(function()
+    executorName = select(1, identifyexecutor())
+end)
+local IS_MATCHA = type(executorName) == "string"
+    and string.find(string.lower(executorName), "matcha", 1, true) ~= nil
+local CAN_REQUIRE_INSTANCES = not IS_MATCHA
+
+-- Windows virtual-key codes
+local VK = {
+    q = 0x51, e = 0x45, f = 0x46, g = 0x47,
+    w = 0x57, a = 0x41, s = 0x53, d = 0x44,
+    shift = 0x10, ctrl = 0x11, space = 0x20,
+    f5 = 0x74, f6 = 0x75,
+}
+
+-- ---------------------------------------------------------------------------
+-- stop a previous copy before rebuilding
+-- ---------------------------------------------------------------------------
+
+local legacyLoaded = _G.__FITD_LOADED == true
+
+if _G.__FITD and type(_G.__FITD.cleanup) == "function" then
+    pcall(_G.__FITD.cleanup)
+end
+
+-- Block the original UnicornHub script from loading on top of this one.
+pcall(function() _G.__FITD_LOADED = "fight_in_a_town" end)
+
+-- ---------------------------------------------------------------------------
+-- saved settings
+-- ---------------------------------------------------------------------------
+
+local saved = {}
+pcall(function()
+    if isfile and isfile(CONFIG_PATH) then
+        local decoded = HttpService:JSONDecode(readfile(CONFIG_PATH))
+        if type(decoded) == "table" then
+            saved = decoded
+        end
+    end
+end)
+
+local function clampNumber(value, fallback, min, max)
+    if type(value) ~= "number" then
+        return fallback
+    end
+    if value < min then value = min end
+    if value > max then value = max end
+    return value
+end
+
+local function readBool(value, fallback)
+    if type(value) == "boolean" then
+        return value
+    end
+    return fallback
+end
+
+local function readColor(value, dr, dg, db, da)
+    if type(value) == "table" then
+        local r = tonumber(value[1] or value.r)
+        local g = tonumber(value[2] or value.g)
+        local b = tonumber(value[3] or value.b)
+        local a = tonumber(value[4] or value.a)
+        if r and g and b then
+            if r > 1 or g > 1 or b > 1 then
+                r, g, b = r / 255, g / 255, b / 255
+            end
+            return {
+                math.clamp(r, 0, 1),
+                math.clamp(g, 0, 1),
+                math.clamp(b, 0, 1),
+                math.clamp(a or 1, 0, 1),
+            }
+        end
+    end
+    return { dr, dg, db, da }
+end
+
+local function readKeyIndex(value)
+    if value == VK.q or value == "q" or value == "Q" then return 0 end
+    if value == VK.e or value == "e" or value == "E" then return 1 end
+    return 2
+end
+
+local function readDirections(savedDirs, legacy)
+    if type(savedDirs) == "table" then
+        return readBool(savedDirs.left, false),
+            readBool(savedDirs.right, false),
+            readBool(savedDirs.back, true)
+    end
+    if legacy == "alternate" then
+        -- The old "alternate" mode only ever pressed Q/E.
+        return true, true, false
+    elseif legacy == "key" then
+        return true, true, true
+    end
+    -- Old "back" mode (and fresh installs) dodge backwards only.
+    return false, false, true
+end
+
+-- 0 = off, 1 = instant wind-up, 2 = timed impact, 3 = every hit. Booleans are
+-- accepted so a hand-edited config cannot break the scanner.
+local function readEarlyMode(value)
+    if value == true then return 1 end
+    if value == false then return 0 end
+    if type(value) == "number" then
+        return math.clamp(math.floor(value), 0, 3)
+    end
+    if value == "always" or value == "everyhit" or value == "every hit"
+        or value == "max" or value == "every" then return 3 end
+    if value == "timed" or value == "impact" then return 2 end
+    if value == "aggressive" then return 2 end
+    if value == "windup" or value == "wind-up" or value == "instant" then return 1 end
+    if value == "off" then return 0 end
+    return 3
+end
+
+local CONFIG_VERSION = 7
+local savedVersion = tonumber(saved.version) or 1
+
+-- v6 makes Every Hit the migration default for v5 configs that still had the
+-- old Wind-up default. An explicit older choice above 1 is kept.
+local savedEarly = saved.earlyDodge
+if savedVersion < 6 and (savedEarly == nil or savedEarly == 1) then
+    savedEarly = 3
+end
+
+-- Configs from before v2 used these values. If a setting is still sitting on
+-- the old default, move it to the faster default; custom values are kept.
+local function migratedNumber(value, oldDefault, newDefault, min, max)
+    if type(value) ~= "number" then
+        return newDefault
+    end
+    if savedVersion < 3 and math.abs(value - oldDefault) < 0.001 then
+        return newDefault
+    end
+    return clampNumber(value, newDefault, min, max)
+end
+
+local legacyLeft, legacyRight, legacyBack = readDirections(saved.directions, saved.direction)
+
+local DEFAULTS = {
+    on = readBool(saved.enabled, true),
+    dirLeft = legacyLeft,
+    dirRight = legacyRight,
+    dirBack = legacyBack,
+    fixedKey = readBool(saved.fixedKey, saved.direction == "key"),
+    key = readKeyIndex(saved.customKey),
+    early = readEarlyMode(savedEarly),
+    range = clampNumber(saved.range, 9, 4, 20),
+    arm = migratedNumber(saved.armThreshold, 26, 18, 10, 60),
+    lunge = migratedNumber(saved.lungeSpeed, 24, 20, 10, 60),
+    cooldown = migratedNumber(saved.cooldown, 0.9, 0.45, 0.2, 3.0),
+    hold = clampNumber(saved.holdMs, 80, 50, 300),
+    focus = readBool(saved.onlyFocused, true),
+    attrs = readBool(saved.useAttributes, true),
+    hit = readBool(saved.reactOnHit, true),
+    packet = readBool(saved.packetDodge, true),
+    esp = readBool(saved.showThreat, true),
+    espName = readBool(saved.showName, true),
+    hud = readBool(saved.showHud, true),
+    espColor = readColor(saved.espColor, 0.92, 0.37, 0.37, 1),
+    hudColor = readColor(saved.hudColor, 0.47, 0.86, 0.59, 1),
+
+    antiGrab = readBool(saved.antiGrab, true),
+    antiRagdoll = readBool(saved.antiRagdoll, false),
+    stamina = readBool(saved.infiniteStamina, false),
+    climb = readBool(saved.infiniteClimb, false),
+    infJump = readBool(saved.infiniteJump, false),
+    noclip = readBool(saved.noClip, false),
+    speedOn = readBool(saved.speedBoost, false),
+    speed = clampNumber(saved.walkSpeed, 32, 16, 120),
+    jumpOn = readBool(saved.highJump, false),
+    jump = clampNumber(saved.jumpPower, 100, 50, 250),
+    fly = readBool(saved.fly, false),
+    flySpeed = clampNumber(saved.flySpeed, 60, 20, 200),
+}
+
+-- Hardcoded factory values used by the Reset button.
+local FACTORY = {
+    on = true,
+    dirLeft = false,
+    dirRight = false,
+    dirBack = true,
+    fixedKey = false,
+    key = 2,
+    early = 3,
+    range = 9,
+    arm = 18,
+    lunge = 20,
+    cooldown = 0.45,
+    hold = 80,
+    focus = true,
+    attrs = true,
+    hit = true,
+    packet = true,
+    esp = true,
+    espName = true,
+    hud = true,
+    espColor = { 0.92, 0.37, 0.37, 1 },
+    hudColor = { 0.47, 0.86, 0.59, 1 },
+
+    antiGrab = true,
+    antiRagdoll = false,
+    stamina = false,
+    climb = false,
+    infJump = false,
+    noclip = false,
+    speedOn = false,
+    speed = 32,
+    jumpOn = false,
+    jump = 100,
+    fly = false,
+    flySpeed = 60,
+}
+
+local CONFIG = {
+    onlyFocused = DEFAULTS.focus,
+    range = DEFAULTS.range,
+    armThreshold = DEFAULTS.arm,
+    lungeSpeed = DEFAULTS.lunge,
+    cooldown = DEFAULTS.cooldown,
+    holdMs = DEFAULTS.hold,
+    directions = {
+        left = DEFAULTS.dirLeft,
+        right = DEFAULTS.dirRight,
+        back = DEFAULTS.dirBack,
+    },
+    fixedKey = DEFAULTS.fixedKey,
+    customKey = DEFAULTS.key == 0 and VK.q or DEFAULTS.key == 1 and VK.e or VK.f,
+    earlyMode = DEFAULTS.early,
+    useAttributes = DEFAULTS.attrs,
+    reactOnHit = DEFAULTS.hit,
+    packetDodge = DEFAULTS.packet,
+    showThreat = DEFAULTS.esp,
+    showName = DEFAULTS.espName,
+    showHud = DEFAULTS.hud,
+
+    antiGrab = DEFAULTS.antiGrab,
+    antiRagdoll = DEFAULTS.antiRagdoll,
+    stamina = DEFAULTS.stamina,
+    climb = DEFAULTS.climb,
+    infJump = DEFAULTS.infJump,
+    noclip = DEFAULTS.noclip,
+    speedOn = DEFAULTS.speedOn,
+    walkSpeed = DEFAULTS.speed,
+    jumpOn = DEFAULTS.jumpOn,
+    jumpPower = DEFAULTS.jump,
+    fly = DEFAULTS.fly,
+    flySpeed = DEFAULTS.flySpeed,
+}
+
+local S = {
+    version = "1.7",
+    config = nil,
+    autoOn = DEFAULTS.on,
+    running = false,
+    dodges = 0,
+    lastReason = "-",
+    lastThreat = "-",
+    lastDodgeAt = 0,
+    cooldownUntil = 0,
+    weaveUntil = 0,
+    pending = {},
+    pendingByChar = {},
+    reasonCounts = {},
+    lastFireAt = {},
+    myHealth = nil,
+    suppressed = {},
+    pressureAt = {},
+    nearest = nil,
+    status = "idle",
+    panic = false,
+    lastToggle = nil,
+    connections = {},
+    lastSave = 0,
+    lastConfigJson = nil,
+    widgetsSynced = false,
+    lastWidgetRead = -1e9,
+    errorLogged = false,
+    lastErrorLog = -1e9,
+    pressFailLogged = false,
+    lastDodgeLog = 0,
+    pendingReleases = {},
+    typingNow = false,
+    focusedNow = true,
+    myRoot = nil,
+    espColor = Color3.new(DEFAULTS.espColor[1], DEFAULTS.espColor[2], DEFAULTS.espColor[3]),
+    espAlpha = DEFAULTS.espColor[4],
+    hudColor = Color3.new(DEFAULTS.hudColor[1], DEFAULTS.hudColor[2], DEFAULTS.hudColor[3]),
+    hudAlpha = DEFAULTS.hudColor[4],
+
+    -- movement / grab state
+    lastChar = nil,
+    baseWalkSpeed = nil,
+    baseJumpPower = nil,
+    baseUseJumpPower = nil,
+    noclipSaved = {},
+    sprintHeld = false,
+    spaceDown = false,
+    staminaMax = {},
+    lastStaminaScan = 0,
+    lastRagdollCheck = 0,
+    lastGrabBreak = 0,
+    lastGrabEscape = 0,
+    lastNoclipScan = 0,
+    grabDodgeUntil = 0,
+    flyChar = nil,
+    flyActive = false,
+    packets = nil,
+    packetConnections = {},
+    packetReady = false,
+    packetAttempts = 0,
+    packetDisabled = false,
+    packetSource = nil,
+    combatHooked = false,
+    grabHooked = false,
+    crc = nil,
+    crcNextTry = 0,
+    styles = nil,
+    playerData = nil,
+    styleCache = {},
+    nativeCueUntil = {},
+    packetSeen = {},
+    lastPacketCleanup = 0,
+    gcResult = nil,
+    gcSnapshot = nil,
+    gcScans = 0,
+    gcScanAt = 0,
+    gcComplete = false,
+    cleaned = false,
+}
+
+S.config = CONFIG
+
+-- ---------------------------------------------------------------------------
+-- small helpers
+-- ---------------------------------------------------------------------------
+
+local function log(msg)
+    print("[fitd] " .. tostring(msg))
+end
+
+-- Errors can repeat every frame (a dead character, a missing packet module).
+-- Log the first few, then once every few seconds instead of spamming.
+local function logThrottled(msg)
+    local now = tick()
+    if now - (S.lastErrorLog or 0) < 5 then return end
+    S.lastErrorLog = now
+    S.errorLogged = true
+    log(msg)
+end
+
+if legacyLoaded then
+    log("old FITD script was already loaded - rejoin to stop its loops")
+end
+
+local function getValue(id, fallback)
+    local ok, value = pcall(UI.GetValue, id)
+    if ok and value ~= nil then
+        return value
+    end
+    return fallback
+end
+
+local function setValue(id, value)
+    pcall(UI.SetValue, id, value)
+end
+
+-- Widgets can keep stale or hand-edited values between runs; clamp anything
+-- numeric before it reaches the combat code.
+local function widgetNumber(id, fallback, min, max)
+    local value = getValue(id, fallback)
+    if type(value) ~= "number" then return fallback end
+    if value < min then return min end
+    if value > max then return max end
+    return value
+end
+
+local function releaseAllKeys()
+    for _, code in ipairs({ VK.q, VK.e, VK.f }) do
+        pcall(function()
+            keyrelease(code)
+        end)
+    end
+end
+
+local KEY_FALLBACK = {
+    [VK.space] = Enum.KeyCode.Space,
+    [VK.shift] = Enum.KeyCode.LeftShift,
+    [VK.ctrl] = Enum.KeyCode.LeftControl,
+    [VK.w] = Enum.KeyCode.W,
+    [VK.a] = Enum.KeyCode.A,
+    [VK.s] = Enum.KeyCode.S,
+    [VK.d] = Enum.KeyCode.D,
+    [VK.g] = Enum.KeyCode.G,
+    [VK.q] = Enum.KeyCode.Q,
+    [VK.e] = Enum.KeyCode.E,
+    [VK.f] = Enum.KeyCode.F,
+}
+
+local function isKeyDown(code)
+    if iskeypressed then
+        local ok, down = pcall(iskeypressed, code)
+        if ok then return down == true end
+    end
+    local key = KEY_FALLBACK[code]
+    if key and UserInputService then
+        local ok, down = pcall(function()
+            return UserInputService:IsKeyDown(key)
+        end)
+        if ok then return down == true end
+    end
+    return false
+end
+
+local function gameFocused()
+    if isrbxactive then
+        local ok, active = pcall(isrbxactive)
+        if ok then return active == true end
+    end
+    return true
+end
+
+local function isTyping()
+    if UserInputService and UserInputService.GetFocusedTextBox then
+        local ok, box = pcall(function()
+            return UserInputService:GetFocusedTextBox()
+        end)
+        if ok then return box ~= nil end
+    end
+    return false
+end
+
+-- ---------------------------------------------------------------------------
+-- drawing overlay (guarded proxy: unknown properties degrade, never error)
+-- ---------------------------------------------------------------------------
+
+local Overlay = {
+    hud = nil,
+    threatBox = nil,
+    threatText = nil,
+    drawings = {},
+    ready = false,
+}
+
+local FONT = nil
+pcall(function()
+    if Drawing and Drawing.Fonts then
+        FONT = Drawing.Fonts.Monospace or Drawing.Fonts.System
+    end
+end)
+
+local function wrapDrawing(d)
+    local mt = {}
+    mt.__index = function(_, k)
+        local ok, v = pcall(function() return d[k] end)
+        if not ok then return nil end
+        if type(v) == "function" then
+            return function(_, ...) return v(d, ...) end
+        end
+        return v
+    end
+    mt.__newindex = function(_, k, v)
+        local ok = pcall(function() d[k] = v end)
+        if not ok and k == "FontSize" then
+            pcall(function() d.TextSize = v end)
+        end
+    end
+    return setmetatable({}, mt)
+end
+
+local function rawNew(kind)
+    local ok, d = pcall(function() return Drawing.new(kind) end)
+    if not ok or d == nil then return nil end
+    return wrapDrawing(d)
+end
+
+local function newText()
+    local d = rawNew("Text")
+    if not d then return nil end
+    d.Visible = false
+    d.Outline = true
+    d.Center = false
+    d.FontSize = 14
+    if FONT then d.Font = FONT end
+    d.Transparency = 1
+    d.ZIndex = 300
+    return d
+end
+
+local function newBox()
+    local d = rawNew("Square")
+    if not d then return nil end
+    d.Visible = false
+    d.Filled = false
+    d.Transparency = 1
+    d.Thickness = 2
+    d.ZIndex = 120
+    return d
+end
+
+local function initDrawing()
+    if not Drawing then return false end
+
+    local hud = newText()
+    if not hud then return false end
+    Overlay.hud = hud
+    Overlay.drawings[#Overlay.drawings + 1] = hud
+
+    local box = newBox()
+    local text = newText()
+    if not box or not text then return false end
+    Overlay.threatBox = box
+    Overlay.threatText = text
+    Overlay.drawings[#Overlay.drawings + 1] = box
+    Overlay.drawings[#Overlay.drawings + 1] = text
+
+    Overlay.ready = true
+    return true
+end
+
+-- ---------------------------------------------------------------------------
+-- character helpers
+-- ---------------------------------------------------------------------------
+
+local ARM_NAMES = { "Right Arm", "Left Arm", "RightHand", "LeftHand", "RightUpperArm", "LeftUpperArm" }
+
+local function partVelocity(p)
+    if not p then return nil end
+    -- AssemblyLinearVelocity is a cheap property read; pcall here used to run
+    -- ~7 times per enemy per scan and dominated the movement scan.
+    return p.AssemblyLinearVelocity or p.Velocity
+end
+
+local function getRoot(char)
+    if not char then return nil end
+    local r = char:FindFirstChild("HumanoidRootPart")
+    if r then return r end
+    return char.PrimaryPart
+end
+
+local function getHumanoid(char)
+    if not char then return nil end
+    return char:FindFirstChildOfClass("Humanoid")
+end
+
+-- Animator reads are all pcalled: Matcha builds and older game rigs may not
+-- expose the class, and a dead character can throw while being cleaned up.
+local function getAnimator(hum)
+    if not hum then return nil end
+    local ok, animator = pcall(function()
+        return hum:FindFirstChildOfClass("Animator")
+    end)
+    if ok and animator then return animator end
+    ok, animator = pcall(function() return hum.Animator end)
+    if ok then return animator end
+    return nil
+end
+
+local function getArms(char)
+    local out = {}
+    for i = 1, #ARM_NAMES do
+        local p = char:FindFirstChild(ARM_NAMES[i])
+        if p and p:IsA("BasePart") then out[#out + 1] = p end
+    end
+    return out
+end
+
+local function distXZ(a, b)
+    local dx = a.X - b.X
+    local dz = a.Z - b.Z
+    return math.sqrt(dx * dx + dz * dz)
+end
+
+-- Facing test without creating Vector3 temporaries: the scan runs many times
+-- per second and every allocation adds up.
+local function facingPoint(root, targetPos)
+    if not root or not targetPos then return false end
+    local cf = root.CFrame
+    local look = cf and cf.LookVector
+    if not look then return true end
+    local pos = root.Position or (cf and cf.Position)
+    if not pos then return true end
+    local tx, tz = targetPos.X - pos.X, targetPos.Z - pos.Z
+    local tm = math.sqrt(tx * tx + tz * tz)
+    local lm = math.sqrt(look.X * look.X + look.Z * look.Z)
+    if tm < 0.01 or lm < 0.01 then return true end
+    return (look.X * tx + look.Z * tz) / (lm * tm) > 0.1
+end
+
+-- ---------------------------------------------------------------------------
+-- optional native game timing (Matcha's getgc, or a normal require)
+-- ---------------------------------------------------------------------------
+
+-- Matcha's require() only loads files, but its getgc() can still surface the
+-- tables the game keeps in its own VM. These helpers look for the combat
+-- packet bus, the style window table, the weave controller and the entity
+-- map. Every lookup is pcall'd and optional: when a build does not expose
+-- them the animation timer below is used instead.
+local function gcField(obj, key)
+    if obj == nil then return nil end
+    local ok, value = pcall(function() return obj[key] end)
+    if ok then return value end
+    return nil
+end
+
+local function gcCallable(obj, key)
+    return type(gcField(obj, key)) == "function"
+end
+
+local function gcSignal(value)
+    if value == nil then return false end
+    local kind = type(value)
+    if kind ~= "table" and kind ~= "userdata" then return false end
+    return gcCallable(value, "listen")
+end
+
+-- getgc(name) is the only bridge into the game's own module tables on Matcha
+-- (require() there is file-only). It scans for fields stored under a name, so
+-- the packet signals can be recovered directly; module tables are only picked
+-- up when they themselves are stored under a string key. One combined scan is
+-- used, and every field read is pcall'd.
+local GC_KEYS = {
+    "CombatSwung", "GrabTried",
+    "Styles", "Packets", "CombatController",
+    "CharacterReplicationController", "PlayerData", "Config",
+}
+
+local function gcDiscover()
+    local now = tick()
+    if S.gcComplete then return S.gcResult end
+    if S.gcResult and now - (S.gcScanAt or 0) < 3 then return S.gcResult end
+    if (S.gcScans or 0) >= 6 then return S.gcResult end
+    if type(getgc) ~= "function" then return nil end
+    S.gcScans = (S.gcScans or 0) + 1
+    S.gcScanAt = now
+
+    local found = S.gcResult or { packets = nil, styles = nil, crc = nil, playerData = nil }
+    local swingSignal, grabSignal = nil, nil
+
+    local function inspect(entry)
+        if type(entry) ~= "table" then return end
+        local key = gcField(entry, "key")
+        local value = gcField(entry, "value")
+        if value == nil then return end
+        if key == "CombatSwung" and gcSignal(value) then
+            swingSignal = value
+        elseif key == "GrabTried" and gcSignal(value) then
+            grabSignal = value
+        end
+        if type(value) ~= "table" then return end
+
+        if not found.packets then
+            local busSwing = gcField(value, "CombatSwung")
+            local busGrab = gcField(value, "GrabTried")
+            if gcSignal(busSwing) or gcSignal(busGrab) then
+                found.packets = { CombatSwung = busSwing, GrabTried = busGrab }
+            end
+        end
+        if not found.styles
+            and gcCallable(value, "get")
+            and gcCallable(value, "exists")
+            and gcCallable(value, "moveOf") then
+            found.styles = value
+        end
+        if not found.crc
+            and gcCallable(value, "getModel")
+            and gcCallable(value, "getLocal") then
+            found.crc = value
+        end
+        if not found.playerData
+            and key == "PlayerData"
+            and gcCallable(value, "get") then
+            found.playerData = value
+        end
+    end
+
+    local ok, entries = pcall(getgc, GC_KEYS)
+    if ok and type(entries) == "table" then
+        for i = 1, #entries do
+            inspect(entries[i])
+        end
+    end
+    if not found.packets and swingSignal then
+        found.packets = { CombatSwung = swingSignal, GrabTried = grabSignal }
+    end
+
+    S.gcResult = found
+    if found.packets and found.styles and found.crc then
+        S.gcComplete = true
+    end
+    return found
+end
+
+local function pingSeconds()
+    if type(GetPingValue) ~= "function" then return 0.08 end
+    local ok, value = pcall(GetPingValue)
+    if ok and type(value) == "number" then
+        return math.clamp(value / 1000, 0.02, 0.2)
+    end
+    return 0.08
+end
+
+local STYLE_ATTR_NAMES = { "Style", "FightingStyle", "StyleName", "CurrentStyle" }
+
+local function playerStyleName(pl)
+    if not pl then return nil end
+    -- The game's own data accessor knows the exact style key.
+    if S.playerData and type(S.playerData.get) == "function" then
+        local ok, value = pcall(S.playerData.get, pl, "Style")
+        if ok and type(value) == "string" and value ~= "" then return value end
+    end
+    local data = nil
+    pcall(function() data = pl:FindFirstChild("Data") end)
+    if data then
+        for i = 1, #STYLE_ATTR_NAMES do
+            local v = nil
+            pcall(function() v = data:FindFirstChild(STYLE_ATTR_NAMES[i]) end)
+            if v then
+                local ok, value = pcall(function() return v.Value end)
+                if ok and type(value) == "string" and value ~= "" then return value end
+            end
+        end
+    end
+    for i = 1, #STYLE_ATTR_NAMES do
+        local ok, value = pcall(function() return pl:GetAttribute(STYLE_ATTR_NAMES[i]) end)
+        if ok and type(value) == "string" and value ~= "" then return value end
+    end
+    return nil
+end
+
+local function styleEntryFor(threat)
+    local styles = S.styles
+    if not styles or type(styles.get) ~= "function" then return nil end
+    local pl = nil
+    if threat and threat.char then
+        pcall(function() pl = Players:GetPlayerFromCharacter(threat.char) end)
+    end
+    local now = tick()
+    local name = nil
+    if pl then
+        local cached = S.styleCache[pl]
+        if cached and now - cached.at < 5 then
+            name = cached.name
+        else
+            name = playerStyleName(pl)
+            S.styleCache[pl] = { name = name, at = now }
+        end
+    end
+    local requested = name or styles.Default
+    local ok, entry = pcall(styles.get, requested)
+    local resolved = requested
+    if (not ok or type(entry) ~= "table") and name then
+        ok, entry = pcall(styles.get, styles.Default)
+        resolved = styles.Default
+    end
+    if ok and type(entry) == "table" then return entry, resolved end
+    return nil, resolved
+end
+
+local function nativeWindows(threat, kind, index)
+    local entry = styleEntryFor(threat)
+    if not entry then return {} end
+    local windows = entry.windows
+    local byKind = windows and windows[kind]
+    if type(byKind) ~= "table" then return {} end
+    local list = byKind[index] or byKind[#byKind]
+    if type(list) ~= "table" then return {} end
+    local speed = tonumber(entry.stats and entry.stats.Speed) or 1
+    if speed < 0.2 then speed = 0.2 end
+    local starts = {}
+    for i = 1, #list, 2 do
+        local value = tonumber(list[i])
+        if value and value >= 0 then
+            starts[#starts + 1] = value / speed
+            if #starts >= 6 then break end
+        end
+    end
+    return starts
+end
+
+local function myChar()
+    return LP.Character
+end
+
+-- ---------------------------------------------------------------------------
+-- threat scanning
+-- ---------------------------------------------------------------------------
+
+local ATTACK_WORDS = { "attack", "punch", "swing", "combo", "m1", "grab", "heavy", "strike" }
+local FLAG_IGNORE_WORDS = {
+    "cooldown", "last", "next", "timestamp",
+    "can", "allow", "enable", "ready",
+}
+
+-- Attack animations start a few frames before the hitbox does, so a new
+-- attack track is the earliest reliable client-side warning we get without
+-- the game's combat packets. Locomotion/emote tracks are ignored; anything
+-- unknown is only a weak signal (handled in the scan below).
+local ANIM_ATTACK_WORDS = {
+    "attack", "punch", "swing", "kick", "strike", "combo", "m1", "melee",
+    "slash", "stab", "uppercut", "hook", "jab", "cross", "roundhouse",
+    "grab", "throw", "shoot", "fire", "cast", "skill", "ability",
+    "sword", "blade", "fist", "claw", "smash", "slam", "swipe",
+    "toolslash", "toollunge",
+}
+local ANIM_SAFE_WORDS = {
+    "idle", "walk", "run", "sprint", "jump", "fall", "freefall", "land",
+    "climb", "swim", "sit", "lay", "sleep", "emote", "dance", "wave",
+    "point", "laugh", "cheer", "salute", "pose", "lean", "toolnone",
+    "toolidle", "equip", "unequip", "draw", "sheath", "reload", "death",
+    "die", "ko", "stun", "ragdoll", "flinch", "block", "guard",
+}
+
+local charCache = {}
+local animConns = {}
+
+local function hasAnyWord(text, words)
+    local low = string.lower(tostring(text))
+    for i = 1, #words do
+        if string.find(low, words[i], 1, true) then
+            return true
+        end
+    end
+    return false
+end
+
+local function animTrackLabel(track)
+    local name, id = "", ""
+    pcall(function()
+        local anim = track.Animation
+        if anim then
+            name = tostring(anim.Name or "")
+            id = tostring(anim.AnimationId or "")
+        end
+    end)
+    return name .. " " .. id
+end
+
+local function animTrackTime(track)
+    local ok, value = pcall(function() return track.TimePosition end)
+    if ok and type(value) == "number" then return value end
+    return 0
+end
+
+local function animTrackLength(track)
+    local ok, value = pcall(function() return track.Length end)
+    if ok and type(value) == "number" and value > 0 then return value end
+    return 0
+end
+
+-- GetPlayingAnimationTracks is a C++ boundary call, so throttle it. A track
+-- that restarts is still caught by comparing TimePosition (some games reuse
+-- one AnimationTrack for every punch).
+local ANIM_SCAN_INTERVAL = 0.03
+local ANIM_SIGNAL_HOLD = 0.1
+
+local function setAnimSignal(info, track, now)
+    local label = animTrackLabel(track)
+    -- Polling can notice a clip a few frames late. TimePosition dates the
+    -- clip, so the impact estimate still lines up with the true swing start.
+    local started = now - animTrackTime(track)
+    if hasAnyWord(label, ANIM_ATTACK_WORDS) then
+        info.animAttackUntil = now + ANIM_SIGNAL_HOLD
+        info.attackAt = started
+        info.attackLen = animTrackLength(track)
+        info.attackHeavy = hasAnyWord(label, {
+            "heavy", "kick", "slam", "smash", "finisher", "grab", "throw",
+        })
+    elseif not hasAnyWord(label, ANIM_SAFE_WORDS) then
+        info.animUnknownUntil = now + ANIM_SIGNAL_HOLD
+        info.animUnknownAt = started
+        info.animUnknownLen = animTrackLength(track)
+    end
+end
+
+-- AnimationPlayed fires the moment the track starts, before the next poll.
+-- The connection is optional: a Matcha build without the signal falls back
+-- to the polling scan below. Handlers are pcalled so a dying character can
+-- never take the executor down.
+local function connectAnimator(char, animator)
+    if not char or not animator then return end
+    local existing = animConns[char]
+    if existing then
+        if existing.animator == animator then return end
+        pcall(function() existing.conn:Disconnect() end)
+        pcall(function() existing.conn:disconnect() end)
+        animConns[char] = nil
+    end
+    local ok, conn = pcall(function()
+        return animator.AnimationPlayed:Connect(function(track)
+            pcall(function()
+                local info = charCache[char]
+                if info and info.animator == animator then
+                    setAnimSignal(info, track, tick())
+                end
+            end)
+        end)
+    end)
+    if ok and conn then
+        animConns[char] = { conn = conn, animator = animator }
+    end
+end
+
+local function animScan(info, now)
+    if not info.animator then
+        if now - (info.animTryAt or 0) < 1 then return end
+        info.animTryAt = now
+        info.animator = getAnimator(info.hum)
+        if not info.animator then return end
+        connectAnimator(info.char, info.animator)
+    end
+    if now - (info.animAt or 0) < ANIM_SCAN_INTERVAL then return end
+    info.animAt = now
+
+    local ok, tracks = pcall(function()
+        return info.animator:GetPlayingAnimationTracks()
+    end)
+    if not ok or type(tracks) ~= "table" then
+        info.animator = nil
+        return
+    end
+
+    local seen = info.animSeen
+    if not seen or now - (info.animLast or 0) > 0.5 then
+        -- First look (or returning after a gap): remember what is already
+        -- playing so an old track is not treated as a fresh attack.
+        seen = {}
+        local times = {}
+        for i = 1, #tracks do
+            seen[tracks[i]] = true
+            times[tracks[i]] = animTrackTime(tracks[i])
+        end
+        info.animSeen = seen
+        info.animTimes = times
+        info.animLast = now
+        return
+    end
+
+    local oldTimes = info.animTimes or {}
+    local current, currentTimes = {}, {}
+    for i = 1, #tracks do
+        local track = tracks[i]
+        local tp = animTrackTime(track)
+        local isNew = not seen[track]
+        if not isNew then
+            local last = oldTimes[track]
+            if last and tp < last - 0.05 then isNew = true end
+        end
+        current[track] = true
+        currentTimes[track] = tp
+
+        if isNew then
+            setAnimSignal(info, track, now)
+        end
+    end
+    info.animSeen = current
+    info.animTimes = currentTimes
+    info.animLast = now
+end
+
+local function charInfo(char)
+    local now = tick()
+    local old = charCache[char]
+    if old then
+        if old.root.Parent ~= nil and (now - old.at) < 2 then
+            return old
+        end
+        charCache[char] = nil
+    end
+
+    local root = getRoot(char)
+    if not root then return nil end
+    local hum = getHumanoid(char)
+    local same = old ~= nil and old.root == root
+    local c = {
+        char = char,
+        root = root,
+        hum = hum,
+        arms = getArms(char),
+        armPrev = same and old.armPrev or {},
+        armAt = same and old.armAt or 0,
+        at = now,
+        attrsAt = same and old.attrsAt or 0,
+        flagged = same and old.flagged or false,
+        animator = same and old.animator or getAnimator(hum),
+        animAt = same and old.animAt or 0,
+        animLast = same and old.animLast or 0,
+        animSeen = same and old.animSeen or nil,
+        animTimes = same and old.animTimes or nil,
+        animAttackUntil = same and old.animAttackUntil or 0,
+        animUnknownUntil = same and old.animUnknownUntil or 0,
+        attackAt = same and old.attackAt or 0,
+        attackLen = same and old.attackLen or 0,
+        attackHeavy = same and old.attackHeavy or false,
+        animUnknownAt = same and old.animUnknownAt or 0,
+        animUnknownLen = same and old.animUnknownLen or 0,
+        animTryAt = same and old.animTryAt or 0,
+    }
+    if c.animator then connectAnimator(char, c.animator) end
+    charCache[char] = c
+    return c
+end
+
+local lastCharPrune = 0
+
+local function pruneCache()
+    local now = tick()
+    if now - lastCharPrune < 5 then return end
+    lastCharPrune = now
+    for k, c in pairs(charCache) do
+        if c.root.Parent == nil then
+            charCache[k] = nil
+            local ac = animConns[k]
+            if ac then
+                pcall(function() ac.conn:Disconnect() end)
+                pcall(function() ac.conn:disconnect() end)
+                animConns[k] = nil
+            end
+        end
+    end
+end
+
+local function checkFlags(char, hum, pl, root)
+    local tool = nil
+    pcall(function() tool = char:FindFirstChildOfClass("Tool") end)
+    for _, holder in ipairs({ char, hum, pl, root, tool }) do
+        if holder then
+            local okAttr, attrs = pcall(function() return holder:GetAttributes() end)
+            if okAttr and type(attrs) == "table" then
+                for k, v in pairs(attrs) do
+                    -- Number 0 is truthy in Lua; a zeroed cooldown/timer
+                    -- attribute must not look like an active attack.
+                    if v ~= nil and v ~= false and v ~= 0 and v ~= "" then
+                        local low = string.lower(tostring(k))
+                        local ignored = false
+                        for w = 1, #FLAG_IGNORE_WORDS do
+                            if string.find(low, FLAG_IGNORE_WORDS[w], 1, true) then
+                                ignored = true
+                                break
+                            end
+                        end
+                        if not ignored then
+                            for w = 1, #ATTACK_WORDS do
+                                if string.find(low, ATTACK_WORDS[w], 1, true) then
+                                    return true
+                                end
+                            end
+                        end
+                    end
+                end
+            end
+        end
+    end
+    return false
+end
+
+-- 50 Hz is plenty: AnimationPlayed fires on the first frame of a wind-up and
+-- the scan only has to catch arm motion between polls. The old 66 Hz scan
+-- re-read every arm's velocity 66 times a second, which was pure overhead on
+-- RenderStepped.
+local SCAN_INTERVAL = 0.02
+local lastScan = 0
+
+-- Limbs are welded to the same assembly as HumanoidRootPart, so
+-- AssemblyLinearVelocity is identical for arms and root (relative speed 0).
+-- What actually moves during a swing is the arm's position in root space.
+-- Track that delta instead.
+local function armPoseSpeed(info, now)
+    local count = #info.arms
+    if count == 0 then return 0 end
+
+    local dt = now - info.armAt
+    local measure = info.armAt > 0 and dt >= 0.004 and dt <= 0.2
+    local speed = 0
+    if measure then
+        local cf = info.root.CFrame
+        local prev = info.armPrev
+        for a = 1, count do
+            local localPos = cf:PointToObjectSpace(info.arms[a].Position)
+            local old = prev[a]
+            prev[a] = localPos
+            if old then
+                local dx, dy, dz = localPos.X - old.X, localPos.Y - old.Y, localPos.Z - old.Z
+                local s = math.sqrt(dx * dx + dy * dy + dz * dz) / dt
+                if s > speed then speed = s end
+            end
+        end
+    else
+        local cf = info.root.CFrame
+        local prev = info.armPrev
+        for a = 1, count do
+            prev[a] = cf:PointToObjectSpace(info.arms[a].Position)
+        end
+    end
+    info.armAt = now
+    return speed
+end
+
+local function scanThreats(myRoot)
+    local best = nil
+    local cues = {}
+    local nearChar, nearName, nearDist, nearRoot, nearDanger = nil, nil, nil, nil, 0
+
+    pruneCache()
+
+    local okPlayers, list = pcall(function() return Players:GetPlayers() end)
+    if not okPlayers or type(list) ~= "table" then return nil, cues end
+
+    local now = tick()
+    local myPos = myRoot.Position
+    local earlyOn = (CONFIG.earlyMode or 0) > 0 and S.running
+    for i = 1, #list do
+        local pl = list[i]
+        if pl ~= LP then
+            local char = pl.Character
+            if char and char ~= myRoot.Parent then
+                local info = charInfo(char)
+                if info then
+                    local epos = info.root.Position
+                    if epos then
+                        local dist = distXZ(epos, myPos)
+
+                        if dist <= CONFIG.range + 4 then
+                            -- Always advance the pose sample, even while the
+                            -- attacker is suppressed, so the next scan does not
+                            -- compare against a stale arm position.
+                            local armSpeed = armPoseSpeed(info, now)
+
+                            if not nearDist or dist < nearDist then
+                                nearChar = char
+                                nearName = pl.Name
+                                nearDist = dist
+                                nearRoot = info.root
+                            end
+
+                            local untilT = S.suppressed[char]
+                            if not (untilT and now < untilT) then
+                                local facing = facingPoint(info.root, myPos)
+
+                                local rootVel = partVelocity(info.root)
+                                local speed = 0
+                                local closing = false
+                                if rootVel then
+                                    local vx, vz = rootVel.X, rootVel.Z
+                                    local tx, tz = myPos.X - epos.X, myPos.Z - epos.Z
+                                    local m = math.sqrt(tx * tx + tz * tz)
+                                    if m > 0.01 then
+                                        local toward = (vx * tx + vz * tz) / m
+                                        speed = math.sqrt(vx * vx + vz * vz)
+                                        closing = toward > (speed * 0.7)
+                                            and speed >= CONFIG.lungeSpeed
+                                    end
+                                end
+
+                                local flagged = false
+                                if CONFIG.useAttributes and dist <= CONFIG.range then
+                                    local attrInterval = earlyOn and 0.05 or 0.1
+                                    if now - info.attrsAt > attrInterval then
+                                        info.attrsAt = now
+                                        info.flagged = checkFlags(char, info.hum, pl, info.root)
+                                    end
+                                    flagged = info.flagged
+                                end
+
+                                -- Early layer: a new attack animation or the
+                                -- first frames of an arm swing land before the
+                                -- normal swing threshold does.
+                                local windup, animGuess = false, false
+                                if earlyOn and dist <= CONFIG.range then
+                                    animScan(info, now)
+                                    local aimed = facing or dist <= 5
+                                    windup = aimed and now < (info.animAttackUntil or 0)
+                                    animGuess = facing
+                                        and dist <= math.min(CONFIG.range, 6)
+                                        and now < (info.animUnknownUntil or 0)
+                                        and (armSpeed >= 2.5 or flagged or closing
+                                            or CONFIG.earlyMode >= 2)
+                                end
+
+                                local earlyNeed = math.max(4, CONFIG.armThreshold * 0.45)
+                                -- Running swings the arms hard enough to look like
+                                -- a punch. While the attacker is moving, ask for
+                                -- most of the normal threshold; standing still
+                                -- keeps the very early sensitivity.
+                                if speed > 8 then
+                                    earlyNeed = math.max(earlyNeed, CONFIG.armThreshold * 0.8)
+                                end
+                                local earlyArm = earlyOn and facing
+                                    and dist <= CONFIG.range
+                                    and armSpeed >= earlyNeed
+                                    and armSpeed < CONFIG.armThreshold
+
+                                local always = false
+                                if earlyOn and CONFIG.earlyMode >= 3 and facing
+                                    and not windup and not earlyArm and not animGuess
+                                    and not flagged and not closing
+                                    and not S.pendingByChar[char] then
+                                    if dist <= CONFIG.range then
+                                        local lastAlways = S.pressureAt[char]
+                                        -- A tap every 0.2s keeps the character
+                                        -- stuck in the weave animation and
+                                        -- wastes the dodge that should cover
+                                        -- the real hit. One tap every 0.5s
+                                        -- leaves time to act between taps.
+                                        local alwaysGap = math.max(0.5,
+                                            math.min(CONFIG.cooldown + 0.2, 0.8))
+                                        always = not lastAlways
+                                            or now - lastAlways >= alwaysGap
+                                    end
+                                end
+
+                                local danger = 0
+                                local impactAt = 0
+                                if dist <= CONFIG.range then
+                                    if windup then
+                                        danger = 6
+                                        -- The clip starts with the swing. Its
+                                        -- length gives a decent first estimate
+                                        -- of when the hitbox opens; the arm
+                                        -- speed below tightens it if needed.
+                                        local len = info.attackLen or 0
+                                        local lead = 0.2
+                                        if len >= 0.35 and len <= 2.2 then
+                                            lead = math.clamp(len * 0.28, 0.16, 0.34)
+                                        end
+                                        if info.attackHeavy then lead = lead + 0.04 end
+                                        impactAt = math.max(now,
+                                            (info.attackAt or now) + lead)
+                                    elseif armSpeed >= CONFIG.armThreshold then
+                                        danger = 4
+                                        impactAt = now + 0.04
+                                    elseif earlyArm then
+                                        danger = 3
+                                        impactAt = now + 0.08
+                                    elseif animGuess then
+                                        danger = 3
+                                        local ulen = info.animUnknownLen or 0
+                                        local lead = 0.2
+                                        if ulen >= 0.35 then
+                                            lead = math.clamp(ulen * 0.28, 0.16, 0.3)
+                                        end
+                                        impactAt = math.max(now,
+                                            (info.animUnknownAt or now) + lead)
+                                    elseif flagged then
+                                        danger = 3
+                                        impactAt = now + 0.12
+                                    elseif closing then
+                                        danger = 2
+                                        impactAt = now + 0.05
+                                    elseif always then
+                                        danger = 1
+                                        impactAt = now
+                                    end
+                                end
+
+                                -- Instant mode keeps the old predictive feel.
+                                if danger > 0 and CONFIG.earlyMode <= 1 then
+                                    impactAt = now
+                                end
+
+                                local threat = {
+                                    name = pl.Name,
+                                    player = pl,
+                                    char = char,
+                                    root = info.root,
+                                    pos = epos,
+                                    dist = dist,
+                                    armSpeed = armSpeed,
+                                    speed = speed,
+                                    closing = closing,
+                                    flagged = flagged,
+                                    windup = windup,
+                                    earlyArm = earlyArm,
+                                    animGuess = animGuess,
+                                    always = always,
+                                    danger = danger,
+                                    impactAt = impactAt,
+                                }
+
+                                if nearChar == char then nearDanger = danger end
+
+                                if danger > 0 then
+                                    cues[#cues + 1] = threat
+                                    if not best or danger > best.danger
+                                        or (danger == best.danger and dist < best.dist) then
+                                        best = threat
+                                    end
+                                end
+                            end
+                        end
+                    end
+                end
+            end
+        end
+    end
+
+    if nearChar then
+        local near = S.nearest
+        if not near then near = {} end
+        near.name = nearName
+        near.dist = nearDist
+        near.char = nearChar
+        near.root = nearRoot
+        near.armed = nearDanger > 0
+        near.danger = nearDanger
+        S.nearest = near
+    else
+        S.nearest = nil
+    end
+    return best, cues
+end
