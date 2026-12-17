@@ -1,6 +1,10 @@
 -- fight in a town - auto dodge + threat ESP
 -- Matcha LuaVM. All settings live in the "fight in a town" tab.
 -- Based on the UnicornHub FITD auto-dodge script.
+-- v1.8 - Matcha low-overhead loops: looser input/overlay/widget polling under
+--        the Matcha LuaVM, cached ragdoll state, cheaper grab and stamina
+--        scans, throttled climb raycasts and batched animation reads. Same
+--        dodge timing and features, far fewer engine calls per second.
 -- v1.7 - impact timing: dodges are scheduled for the hit window instead of
 --        the start of the wind-up, so the game's short i-frames actually cover
 --        the punch. Reads the game's CombatSwung/GrabTried packets and style
@@ -42,6 +46,11 @@ end)
 local IS_MATCHA = type(executorName) == "string"
     and string.find(string.lower(executorName), "matcha", 1, true) ~= nil
 local CAN_REQUIRE_INSTANCES = not IS_MATCHA
+
+-- Matcha's LuaVM pays an external bridge call for every engine read/write
+-- (position, CFrame, attributes, UI, keys, Drawing). Dense loops there make
+-- the whole VM stutter and eventually time out, so IS_MATCHA selects looser
+-- polling intervals below. Dodge presses still fire on every Heartbeat.
 
 -- Windows virtual-key codes
 local VK = {
@@ -290,7 +299,7 @@ local CONFIG = {
 }
 
 local S = {
-    version = "1.7",
+    version = "1.8",
     config = nil,
     autoOn = DEFAULTS.on,
     running = false,
@@ -316,6 +325,14 @@ local S = {
     lastConfigJson = nil,
     widgetsSynced = false,
     lastWidgetRead = -1e9,
+    lastInputPoll = 0,
+    lastHotkeyPoll = 0,
+    drawAccum = 0,
+    lastStaminaDesc = 0,
+    lastGrabDesc = 0,
+    lastClimbAt = 0,
+    ragdollHum = nil,
+    ragdollApplyAt = 0,
     errorLogged = false,
     lastErrorLog = -1e9,
     pressFailLogged = false,
@@ -865,52 +882,53 @@ local function hasAnyWord(text, words)
     return false
 end
 
+-- One pcall reads everything a track contributes (label, playhead, length).
+-- On Matcha every field read crosses the VM boundary, so three separate
+-- pcalls per playing track added up quickly inside the attack scan.
 local function animTrackLabel(track)
-    local name, id = "", ""
+    local name, id, tp, len = "", "", 0, 0
     pcall(function()
         local anim = track.Animation
         if anim then
             name = tostring(anim.Name or "")
             id = tostring(anim.AnimationId or "")
         end
+        local t = track.TimePosition
+        if type(t) == "number" then tp = t end
+        local l = track.Length
+        if type(l) == "number" and l > 0 then len = l end
     end)
-    return name .. " " .. id
-end
-
-local function animTrackTime(track)
-    local ok, value = pcall(function() return track.TimePosition end)
-    if ok and type(value) == "number" then return value end
-    return 0
-end
-
-local function animTrackLength(track)
-    local ok, value = pcall(function() return track.Length end)
-    if ok and type(value) == "number" and value > 0 then return value end
-    return 0
+    return name .. " " .. id, tp, len
 end
 
 -- GetPlayingAnimationTracks is a C++ boundary call, so throttle it. A track
 -- that restarts is still caught by comparing TimePosition (some games reuse
--- one AnimationTrack for every punch).
-local ANIM_SCAN_INTERVAL = 0.03
+-- one AnimationTrack for every punch). Matcha is polled less often because
+-- each poll walks the whole track list over the bridge.
+local ANIM_SCAN_INTERVAL = IS_MATCHA and 0.045 or 0.03
 local ANIM_SIGNAL_HOLD = 0.1
 
-local function setAnimSignal(info, track, now)
-    local label = animTrackLabel(track)
+local function setAnimSignal(info, track, now, label, len, tp)
+    if not label then
+        -- AnimationPlayed delivers the track before the next poll. Read the
+        -- whole tuple here; taking only the first return used to drop the
+        -- clip length and fall back to the short default impact delay.
+        label, tp, len = animTrackLabel(track)
+    end
     -- Polling can notice a clip a few frames late. TimePosition dates the
     -- clip, so the impact estimate still lines up with the true swing start.
-    local started = now - animTrackTime(track)
+    local started = now - (tp or 0)
     if hasAnyWord(label, ANIM_ATTACK_WORDS) then
         info.animAttackUntil = now + ANIM_SIGNAL_HOLD
         info.attackAt = started
-        info.attackLen = animTrackLength(track)
+        info.attackLen = len or 0
         info.attackHeavy = hasAnyWord(label, {
             "heavy", "kick", "slam", "smash", "finisher", "grab", "throw",
         })
     elseif not hasAnyWord(label, ANIM_SAFE_WORDS) then
         info.animUnknownUntil = now + ANIM_SIGNAL_HOLD
         info.animUnknownAt = started
-        info.animUnknownLen = animTrackLength(track)
+        info.animUnknownLen = len or 0
     end
 end
 
@@ -968,8 +986,9 @@ local function animScan(info, now)
         seen = {}
         local times = {}
         for i = 1, #tracks do
+            local _, tp = animTrackLabel(tracks[i])
             seen[tracks[i]] = true
-            times[tracks[i]] = animTrackTime(tracks[i])
+            times[tracks[i]] = tp
         end
         info.animSeen = seen
         info.animTimes = times
@@ -981,7 +1000,7 @@ local function animScan(info, now)
     local current, currentTimes = {}, {}
     for i = 1, #tracks do
         local track = tracks[i]
-        local tp = animTrackTime(track)
+        local label, tp, len = animTrackLabel(track)
         local isNew = not seen[track]
         if not isNew then
             local last = oldTimes[track]
@@ -991,7 +1010,7 @@ local function animScan(info, now)
         currentTimes[track] = tp
 
         if isNew then
-            setAnimSignal(info, track, now)
+            setAnimSignal(info, track, now, label, len, tp)
         end
     end
     info.animSeen = current
@@ -1098,8 +1117,9 @@ end
 -- 50 Hz is plenty: AnimationPlayed fires on the first frame of a wind-up and
 -- the scan only has to catch arm motion between polls. The old 66 Hz scan
 -- re-read every arm's velocity 66 times a second, which was pure overhead on
--- RenderStepped.
-local SCAN_INTERVAL = 0.02
+-- RenderStepped. On Matcha the scan runs at 25 Hz: queued impact dodges are
+-- fired by processPending on every Heartbeat, so dodge accuracy is unchanged.
+local SCAN_INTERVAL = IS_MATCHA and 0.04 or 0.02
 local lastScan = 0
 
 -- Limbs are welded to the same assembly as HumanoidRootPart, so
@@ -1196,6 +1216,7 @@ local function scanThreats(myRoot)
                                 local flagged = false
                                 if CONFIG.useAttributes and dist <= CONFIG.range then
                                     local attrInterval = earlyOn and 0.05 or 0.1
+                                    if IS_MATCHA then attrInterval = attrInterval * 2.5 end
                                     if now - info.attrsAt > attrInterval then
                                         info.attrsAt = now
                                         info.flagged = checkFlags(char, info.hum, pl, info.root)
@@ -1751,7 +1772,7 @@ end
 local lastHealthCheck = 0
 
 local function healthTick(now)
-    if now - lastHealthCheck < 0.05 then return end
+    if now - lastHealthCheck < (IS_MATCHA and 0.15 or 0.05) then return end
     lastHealthCheck = now
 
     local char = myChar()
@@ -1857,7 +1878,7 @@ local function freezeStaminaAttribute(holder, key, current)
 end
 
 local function staminaTick(now)
-    if now - S.lastStaminaScan < 0.25 then return end
+    if now - S.lastStaminaScan < (IS_MATCHA and 0.5 or 0.25) then return end
     S.lastStaminaScan = now
 
     local char = myChar()
@@ -1877,6 +1898,10 @@ local function staminaTick(now)
         end
     end
 
+    -- GetDescendants on PlayerGui can walk hundreds of instances and each IsA
+    -- is a boundary call on Matcha, so the walk gets its own slower cadence.
+    if now - (S.lastStaminaDesc or 0) < (IS_MATCHA and 1.0 or 0.25) then return end
+    S.lastStaminaDesc = now
     -- Only scan the character and PlayerGui; PlayerScripts can hold hundreds
     -- of instances and no game state.
     local descHolders = { char, LP:FindFirstChild("PlayerGui") }
@@ -1994,7 +2019,9 @@ restoreNoClip = function()
     S.noclipSaved = {}
 end
 
-local function infiniteJumpTick()
+local function infiniteJumpTick(now)
+    if IS_MATCHA and now - (S.lastIJumpAt or 0) < 0.08 then return end
+    S.lastIJumpAt = now
     local down = isKeyDown(VK.space)
     if S.typingNow then
         S.spaceDown = down
@@ -2129,13 +2156,20 @@ end
 
 local function antiRagdollTick(now)
     if S.flyActive then return end
-    if now - S.lastRagdollCheck < 0.1 then return end
+    if now - S.lastRagdollCheck < (IS_MATCHA and 0.2 or 0.1) then return end
     S.lastRagdollCheck = now
 
     local hum = getHumanoid(myChar())
     if not hum then return end
-    pcall(function() hum:SetStateEnabled(Enum.HumanoidStateType.Physics, false) end)
-    pcall(function() hum:SetStateEnabled(Enum.HumanoidStateType.PlatformStanding, false) end)
+    -- SetStateEnabled is an engine write; re-issuing it ten times a second was
+    -- pure overhead. Apply it once per humanoid, then refresh rarely in case
+    -- the game re-enables the states.
+    if S.ragdollHum ~= hum or now - (S.ragdollApplyAt or 0) > 3 then
+        S.ragdollHum = hum
+        S.ragdollApplyAt = now
+        pcall(function() hum:SetStateEnabled(Enum.HumanoidStateType.Physics, false) end)
+        pcall(function() hum:SetStateEnabled(Enum.HumanoidStateType.PlatformStanding, false) end)
+    end
     if hum.PlatformStand then
         pcall(function() hum.PlatformStand = false end)
     end
@@ -2149,7 +2183,7 @@ end
 
 local function antiGrabBreakTick(now)
     if S.flyActive then return end
-    if now - S.lastGrabBreak < 0.1 then return end
+    if now - S.lastGrabBreak < (IS_MATCHA and 0.35 or 0.1) then return end
     S.lastGrabBreak = now
 
     local char = myChar()
@@ -2165,26 +2199,33 @@ local function antiGrabBreakTick(now)
         grabbed = true
     end
 
-    local okDesc, desc = pcall(function() return char:GetDescendants() end)
-    if okDesc and type(desc) == "table" then
-        for i = 1, #desc do
-            local obj = desc[i]
-            if obj:IsA("Weld") or obj:IsA("WeldConstraint") or obj:IsA("Motor6D") then
-                local p0, p1 = obj.Part0, obj.Part1
-                if p0 and p1 and (not p0:IsDescendantOf(char) or not p1:IsDescendantOf(char)) then
-                    grabbed = true
-                    pcall(function() obj:Destroy() end)
-                end
-            elseif obj:IsA("AlignPosition") or obj:IsA("AlignOrientation")
-                or obj:IsA("BodyPosition") or obj:IsA("BodyVelocity")
-                or obj:IsA("BodyGyro") or obj:IsA("RopeConstraint")
-                or obj:IsA("BallSocketConstraint") then
-                local low = string.lower(obj.Name)
-                for w = 1, #GRAB_WORDS do
-                    if string.find(low, GRAB_WORDS[w], 1, true) then
+    -- Walking every descendant and calling IsA on each is the expensive part
+    -- of this check. Only run it when the cheap humanoid state looks grabbed,
+    -- plus a slow heartbeat scan for scripted holds that leave the state
+    -- normal. Matcha pays a bridge call per IsA, so its fallback scan is rarer.
+    if grabbed or now - (S.lastGrabDesc or 0) >= (IS_MATCHA and 1.5 or 0.5) then
+        S.lastGrabDesc = now
+        local okDesc, desc = pcall(function() return char:GetDescendants() end)
+        if okDesc and type(desc) == "table" then
+            for i = 1, #desc do
+                local obj = desc[i]
+                if obj:IsA("Weld") or obj:IsA("WeldConstraint") or obj:IsA("Motor6D") then
+                    local p0, p1 = obj.Part0, obj.Part1
+                    if p0 and p1 and (not p0:IsDescendantOf(char) or not p1:IsDescendantOf(char)) then
                         grabbed = true
                         pcall(function() obj:Destroy() end)
-                        break
+                    end
+                elseif obj:IsA("AlignPosition") or obj:IsA("AlignOrientation")
+                    or obj:IsA("BodyPosition") or obj:IsA("BodyVelocity")
+                    or obj:IsA("BodyGyro") or obj:IsA("RopeConstraint")
+                    or obj:IsA("BallSocketConstraint") then
+                    local low = string.lower(obj.Name)
+                    for w = 1, #GRAB_WORDS do
+                        if string.find(low, GRAB_WORDS[w], 1, true) then
+                            grabbed = true
+                            pcall(function() obj:Destroy() end)
+                            break
+                        end
                     end
                 end
             end
@@ -2218,6 +2259,11 @@ local function characterChanged(char)
     S.myHealth = nil
     S.lastNoclipScan = 0
     S.lastGrabEscape = 0
+    S.lastGrabDesc = 0
+    S.lastStaminaDesc = 0
+    S.lastClimbAt = 0
+    S.ragdollHum = nil
+    S.ragdollApplyAt = 0
     S.pending = {}
     S.pendingByChar = {}
     S.lastFireAt = {}
@@ -2253,16 +2299,26 @@ local function movementTick(now)
     else
         restoreJumpPower()
     end
-    infiniteJumpTick()
+    if CONFIG.infJump then
+        infiniteJumpTick(now)
+    else
+        S.spaceDown = false
+    end
     if CONFIG.antiRagdoll then antiRagdollTick(now) end
     if CONFIG.antiGrab then antiGrabBreakTick(now) end
 end
 
-local function physicsTick()
+local function physicsTick(now)
+    now = now or tick()
     if S.flyActive then
         updateFlyVelocity()
     elseif CONFIG.climb and not S.typingNow then
-        climbTick()
+        -- A climb raycast plus two key reads every frame is heavy on Matcha;
+        -- 12 Hz still climbs smoothly.
+        if not IS_MATCHA or now - (S.lastClimbAt or 0) >= 0.08 then
+            S.lastClimbAt = now
+            climbTick()
+        end
     end
 end
 
@@ -3079,8 +3135,10 @@ end
 local f5Down = false
 local f6Down = false
 
-local function pollHotkeys()
+local function pollHotkeys(now)
     if not iskeypressed then return end
+    if IS_MATCHA and now - (S.lastHotkeyPoll or 0) < 0.1 then return end
+    S.lastHotkeyPoll = now
     if S.typingNow then
         -- Chat has focus: swallow edges so closing chat does not toggle.
         f5Down = isKeyDown(VK.f5)
@@ -3111,13 +3169,22 @@ end
 -- ---------------------------------------------------------------------------
 
 local function logicTick(now)
-    S.typingNow = isTyping()
-    S.focusedNow = gameFocused()
+    -- Focus, chat-box state and hotkeys are engine reads. On Matcha poll them
+    -- at ~7 Hz instead of once per frame; dodgeNow still checks the live
+    -- chat/focus state before it presses a key.
+    if not IS_MATCHA or now - (S.lastInputPoll or 0) >= 0.15 then
+        S.lastInputPoll = now
+        S.typingNow = isTyping()
+        S.focusedNow = gameFocused()
+        pollHotkeys(now)
+        -- LP.Character and FindFirstChild("HumanoidRootPart") are two engine
+        -- reads. On Matcha they ride the same slower poll; processPending
+        -- still resolves the live root when a queued dodge is actually due.
+        local char = myChar()
+        characterChanged(char)
+        S.myRoot = getRoot(char)
+    end
     releasePending(now)
-
-    local char = myChar()
-    characterChanged(char)
-    S.myRoot = getRoot(char)
 
     -- Widgets are polled at 10 Hz instead of 60 Hz. Every read is a pcall
     -- into the UI layer; dragging sliders used to multiply that cost.
@@ -3126,7 +3193,6 @@ local function logicTick(now)
         readWidgets()
         syncToggle()
     end
-    pollHotkeys()
 
     if S.autoOn and S.panic then
         S.panic = false
@@ -3159,8 +3225,19 @@ end
 -- Drawing is the only thing that belongs on RenderStepped. Combat scanning,
 -- widget polling and movement run on Heartbeat so a heavy scan cannot push a
 -- frame late.
-local function drawFrame()
+-- Drawing text/boxes is also a boundary call per property write on Matcha, so
+-- the overlay refreshes at ~20-30 Hz instead of every rendered frame. The
+-- state only changes on dodge events, which this rate still shows instantly.
+local function drawFrame(dt)
     if not Overlay.ready then return end
+    if type(dt) ~= "number" then dt = 0.016 end
+    local interval = IS_MATCHA and 0.05 or 0.033
+    local acc = (S.drawAccum or 0) + dt
+    if acc < interval then
+        S.drawAccum = acc
+        return
+    end
+    S.drawAccum = 0
     drawAll()
 end
 
@@ -3292,19 +3369,20 @@ if Drawing then
     end
 end
 
-S.connections[#S.connections + 1] = RunService.RenderStepped:Connect(function()
-    local ok, err = pcall(drawFrame)
+S.connections[#S.connections + 1] = RunService.RenderStepped:Connect(function(dt)
+    local ok, err = pcall(drawFrame, dt)
     if not ok then
         logThrottled("draw error: " .. tostring(err))
     end
 end)
 
 S.connections[#S.connections + 1] = RunService.Heartbeat:Connect(function()
-    local ok, err = pcall(logicTick, tick())
+    local now = tick()
+    local ok, err = pcall(logicTick, now)
     if not ok then
         logThrottled("logic error: " .. tostring(err))
     end
-    local ok2, err2 = pcall(physicsTick)
+    local ok2, err2 = pcall(physicsTick, now)
     if not ok2 then
         logThrottled("physics error: " .. tostring(err2))
     end
