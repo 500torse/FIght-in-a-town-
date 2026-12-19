@@ -1,6 +1,18 @@
 -- fight in a town - auto dodge + threat ESP
 -- Matcha LuaVM. All settings live in the "fight in a town" tab.
 -- Based on the UnicornHub FITD auto-dodge script.
+-- v1.10 - unarmed guard everywhere: Q/E/F never get pressed without a
+--        weapon out (grab packets, anti-grab weld checks and the aim lock
+--        all follow the same rule) - only a real grab-hold escape may press
+--        them unarmed. Non-weapon Tools (rods, pickaxes...) do not count as
+--        armed. Aim Lock is OFF by default now. No more NaN Drawing coords.
+-- v1.9 - no random dodge taps: attack dodges only fire while a Tool is
+--        equipped, and Every Hit's close-range guard only runs while that
+--        attacker is actually mid-attack. Legs are tracked like arms so kicks
+--        get the same swing/early timing as punches. Aim Lock points the
+--        camera at a target's head, torso or arms (never legs/root) while
+--        Fists are out. New No Fall Damage toggle caps fall speed, blocks the
+--        FallenDown state and refunds landing damage.
 -- v1.8 - Matcha low-overhead loops: looser input/overlay/widget polling under
 --        the Matcha LuaVM, cached ragdoll state, cheaper grab and stamina
 --        scans, throttled climb raycasts and batched animation reads. Same
@@ -163,7 +175,7 @@ local function readEarlyMode(value)
     return 3
 end
 
-local CONFIG_VERSION = 7
+local CONFIG_VERSION = 8
 local savedVersion = tonumber(saved.version) or 1
 
 -- v6 makes Every Hit the migration default for v5 configs that still had the
@@ -210,6 +222,10 @@ local DEFAULTS = {
     espColor = readColor(saved.espColor, 0.92, 0.37, 0.37, 1),
     hudColor = readColor(saved.hudColor, 0.47, 0.86, 0.59, 1),
 
+    aim = readBool(saved.aimLock, false),
+    aimRange = clampNumber(saved.aimRange, 22, 6, 60),
+    noFall = readBool(saved.noFallDamage, true),
+
     antiGrab = readBool(saved.antiGrab, true),
     antiRagdoll = readBool(saved.antiRagdoll, false),
     stamina = readBool(saved.infiniteStamina, false),
@@ -247,6 +263,10 @@ local FACTORY = {
     hud = true,
     espColor = { 0.92, 0.37, 0.37, 1 },
     hudColor = { 0.47, 0.86, 0.59, 1 },
+
+    aim = false,
+    aimRange = 22,
+    noFall = true,
 
     antiGrab = true,
     antiRagdoll = false,
@@ -296,10 +316,13 @@ local CONFIG = {
     jumpPower = DEFAULTS.jump,
     fly = DEFAULTS.fly,
     flySpeed = DEFAULTS.flySpeed,
+    aimLock = DEFAULTS.aim,
+    aimRange = DEFAULTS.aimRange,
+    noFall = DEFAULTS.noFall,
 }
 
 local S = {
-    version = "1.8",
+    version = "1.10",
     config = nil,
     autoOn = DEFAULTS.on,
     running = false,
@@ -313,9 +336,13 @@ local S = {
     pendingByChar = {},
     reasonCounts = {},
     lastFireAt = {},
+    armed = nil,
+    armedAt = nil,
     myHealth = nil,
     suppressed = {},
     pressureAt = {},
+    attackActiveUntil = {},
+    aimTarget = nil,
     nearest = nil,
     status = "idle",
     panic = false,
@@ -360,6 +387,11 @@ local S = {
     lastGrabBreak = 0,
     lastGrabEscape = 0,
     lastNoclipScan = 0,
+    lastFallCheck = 0,
+    fallHum = nil,
+    fallApplyAt = 0,
+    fallPeakVy = 0,
+    fallRecentUntil = 0,
     grabDodgeUntil = 0,
     flyChar = nil,
     flyActive = false,
@@ -580,7 +612,16 @@ end
 -- character helpers
 -- ---------------------------------------------------------------------------
 
-local ARM_NAMES = { "Right Arm", "Left Arm", "RightHand", "LeftHand", "RightUpperArm", "LeftUpperArm" }
+local H = {}
+
+local ARM_NAMES = {
+    "Right Arm", "Left Arm", "RightHand", "LeftHand",
+    "RightUpperArm", "LeftUpperArm", "RightLowerArm", "LeftLowerArm",
+}
+H.LEG_NAMES = {
+    "Right Leg", "Left Leg", "RightFoot", "LeftFoot",
+    "RightUpperLeg", "LeftUpperLeg", "RightLowerLeg", "LeftLowerLeg",
+}
 
 local function partVelocity(p)
     if not p then return nil end
@@ -614,13 +655,42 @@ local function getAnimator(hum)
     return nil
 end
 
-local function getArms(char)
+local function getLimbs(char, names)
     local out = {}
-    for i = 1, #ARM_NAMES do
-        local p = char:FindFirstChild(ARM_NAMES[i])
+    for i = 1, #names do
+        local p = char:FindFirstChild(names[i])
         if p and p:IsA("BasePart") then out[#out + 1] = p end
     end
     return out
+end
+
+-- Q/E/F are also bound to parkour moves when no Tool is equipped. Pressing
+-- them from auto-dodge while unarmed is what looked like random jumping and
+-- flipping near other players, so attack dodges only run with a Tool out.
+-- Utility tools (fishing rods, pickaxes and so on) are not weapons either:
+-- the game still treats Q/E/F as parkour while one of those is held.
+local NON_COMBAT_TOOLS = {
+    "fish", "rod", "bait", "bucket", "pickaxe", "shovel", "watering",
+    "seed", "plant", "ore", "food", "drink", "potion", "coin", "cash",
+    "money", "map", "camera", "phone", "book", "ticket",
+}
+
+function H.hasCombatTool(char)
+    if not char then return false end
+    local ok, tool = pcall(function()
+        return char:FindFirstChildOfClass("Tool")
+    end)
+    if not ok or not tool then return false end
+    local okName, name = pcall(function() return tool.Name end)
+    if okName and type(name) == "string" then
+        local low = string.lower(name)
+        for i = 1, #NON_COMBAT_TOOLS do
+            if string.find(low, NON_COMBAT_TOOLS[i], 1, true) then
+                return false
+            end
+        end
+    end
+    return true
 end
 
 local function distXZ(a, b)
@@ -840,12 +910,28 @@ local function myChar()
     return LP.Character
 end
 
+-- Dodge keys (Q/E/F) are parkour inputs without a weapon out, so every
+-- caller that presses them must agree on "armed". Cache the check for a
+-- tenth of a second: asking the character for a Tool is a bridge call on
+-- Matcha, and dodge decisions fire in bursts.
+local function armedForDodge()
+    local now = tick()
+    if S.armedAt and now - S.armedAt < 0.1 then
+        return S.armed == true
+    end
+    S.armedAt = now
+    S.armed = H.hasCombatTool(myChar())
+    return S.armed
+end
+
 -- ---------------------------------------------------------------------------
 -- threat scanning
 -- ---------------------------------------------------------------------------
 
-local ATTACK_WORDS = { "attack", "punch", "swing", "combo", "m1", "grab", "heavy", "strike" }
-local FLAG_IGNORE_WORDS = {
+local WORDS = {}
+
+WORDS.attack = { "attack", "punch", "swing", "combo", "m1", "grab", "heavy", "strike" }
+WORDS.ignore = {
     "cooldown", "last", "next", "timestamp",
     "can", "allow", "enable", "ready",
 }
@@ -854,14 +940,14 @@ local FLAG_IGNORE_WORDS = {
 -- attack track is the earliest reliable client-side warning we get without
 -- the game's combat packets. Locomotion/emote tracks are ignored; anything
 -- unknown is only a weak signal (handled in the scan below).
-local ANIM_ATTACK_WORDS = {
+WORDS.anim = {
     "attack", "punch", "swing", "kick", "strike", "combo", "m1", "melee",
     "slash", "stab", "uppercut", "hook", "jab", "cross", "roundhouse",
     "grab", "throw", "shoot", "fire", "cast", "skill", "ability",
     "sword", "blade", "fist", "claw", "smash", "slam", "swipe",
     "toolslash", "toollunge",
 }
-local ANIM_SAFE_WORDS = {
+WORDS.safe = {
     "idle", "walk", "run", "sprint", "jump", "fall", "freefall", "land",
     "climb", "swim", "sit", "lay", "sleep", "emote", "dance", "wave",
     "point", "laugh", "cheer", "salute", "pose", "lean", "toolnone",
@@ -918,14 +1004,14 @@ local function setAnimSignal(info, track, now, label, len, tp)
     -- Polling can notice a clip a few frames late. TimePosition dates the
     -- clip, so the impact estimate still lines up with the true swing start.
     local started = now - (tp or 0)
-    if hasAnyWord(label, ANIM_ATTACK_WORDS) then
+    if hasAnyWord(label, WORDS.anim) then
         info.animAttackUntil = now + ANIM_SIGNAL_HOLD
         info.attackAt = started
         info.attackLen = len or 0
         info.attackHeavy = hasAnyWord(label, {
             "heavy", "kick", "slam", "smash", "finisher", "grab", "throw",
         })
-    elseif not hasAnyWord(label, ANIM_SAFE_WORDS) then
+    elseif not hasAnyWord(label, WORDS.safe) then
         info.animUnknownUntil = now + ANIM_SIGNAL_HOLD
         info.animUnknownAt = started
         info.animUnknownLen = len or 0
@@ -1036,9 +1122,11 @@ local function charInfo(char)
         char = char,
         root = root,
         hum = hum,
-        arms = getArms(char),
+        arms = getLimbs(char, ARM_NAMES),
+        legs = getLimbs(char, H.LEG_NAMES),
         armPrev = same and old.armPrev or {},
-        armAt = same and old.armAt or 0,
+        legPrev = same and old.legPrev or {},
+        poseAt = same and old.poseAt or 0,
         at = now,
         attrsAt = same and old.attrsAt or 0,
         flagged = same and old.flagged or false,
@@ -1093,15 +1181,15 @@ local function checkFlags(char, hum, pl, root)
                     if v ~= nil and v ~= false and v ~= 0 and v ~= "" then
                         local low = string.lower(tostring(k))
                         local ignored = false
-                        for w = 1, #FLAG_IGNORE_WORDS do
-                            if string.find(low, FLAG_IGNORE_WORDS[w], 1, true) then
+                        for w = 1, #WORDS.ignore do
+                            if string.find(low, WORDS.ignore[w], 1, true) then
                                 ignored = true
                                 break
                             end
                         end
                         if not ignored then
-                            for w = 1, #ATTACK_WORDS do
-                                if string.find(low, ATTACK_WORDS[w], 1, true) then
+                            for w = 1, #WORDS.attack do
+                                if string.find(low, WORDS.attack[w], 1, true) then
                                     return true
                                 end
                             end
@@ -1123,21 +1211,17 @@ local SCAN_INTERVAL = IS_MATCHA and 0.04 or 0.02
 local lastScan = 0
 
 -- Limbs are welded to the same assembly as HumanoidRootPart, so
--- AssemblyLinearVelocity is identical for arms and root (relative speed 0).
--- What actually moves during a swing is the arm's position in root space.
--- Track that delta instead.
-local function armPoseSpeed(info, now)
-    local count = #info.arms
-    if count == 0 then return 0 end
-
-    local dt = now - info.armAt
-    local measure = info.armAt > 0 and dt >= 0.004 and dt <= 0.2
+-- AssemblyLinearVelocity is identical for arms/legs and root (relative speed
+-- 0). What actually moves during a swing or kick is the limb's position in
+-- root space. Track that delta for both arms and legs in one pass so a kick
+-- gets the same early warning as a punch.
+function H.limbPoseSpeed(parts, prev, cf, dt, measure)
+    local count = #parts
     local speed = 0
+    if count == 0 then return 0 end
     if measure then
-        local cf = info.root.CFrame
-        local prev = info.armPrev
         for a = 1, count do
-            local localPos = cf:PointToObjectSpace(info.arms[a].Position)
+            local localPos = cf:PointToObjectSpace(parts[a].Position)
             local old = prev[a]
             prev[a] = localPos
             if old then
@@ -1147,14 +1231,31 @@ local function armPoseSpeed(info, now)
             end
         end
     else
-        local cf = info.root.CFrame
-        local prev = info.armPrev
         for a = 1, count do
-            prev[a] = cf:PointToObjectSpace(info.arms[a].Position)
+            prev[a] = cf:PointToObjectSpace(parts[a].Position)
         end
     end
-    info.armAt = now
     return speed
+end
+
+function H.poseSpeeds(info, now)
+    local dt = now - info.poseAt
+    local measure = info.poseAt > 0 and dt >= 0.004 and dt <= 0.2
+    local cf = info.root.CFrame
+    local armSpeed = H.limbPoseSpeed(info.arms, info.armPrev, cf, dt, measure)
+    local legSpeed = H.limbPoseSpeed(info.legs, info.legPrev, cf, dt, measure)
+    info.poseAt = now
+    return armSpeed, legSpeed
+end
+
+-- Every Hit's guard is only allowed to keep weaving while the attacker is
+-- actually in an attack (clip playing, limb moving, flagged or closing).
+function H.noteAttack(char, now, untilT)
+    if not char or not untilT then return end
+    if untilT > now + 2.2 then untilT = now + 2.2 end
+    if untilT > (S.attackActiveUntil[char] or 0) then
+        S.attackActiveUntil[char] = untilT
+    end
 end
 
 local function scanThreats(myRoot)
@@ -1182,10 +1283,10 @@ local function scanThreats(myRoot)
                         local dist = distXZ(epos, myPos)
 
                         if dist <= CONFIG.range + 4 then
-                            -- Always advance the pose sample, even while the
+                            -- Always advance the pose samples, even while the
                             -- attacker is suppressed, so the next scan does not
-                            -- compare against a stale arm position.
-                            local armSpeed = armPoseSpeed(info, now)
+                            -- compare against a stale arm or leg position.
+                            local armSpeed, legSpeed = H.poseSpeeds(info, now)
 
                             if not nearDist or dist < nearDist then
                                 nearChar = char
@@ -1213,6 +1314,17 @@ local function scanThreats(myRoot)
                                     end
                                 end
 
+                                -- Legs swing hard while running, so a fast leg
+                                -- delta only counts as a kick when the attacker
+                                -- is mostly planted or the kick is very fast.
+                                local limbSpeed = armSpeed
+                                if legSpeed > limbSpeed then
+                                    if speed <= 6
+                                        or legSpeed >= CONFIG.armThreshold * 1.8 then
+                                        limbSpeed = legSpeed
+                                    end
+                                end
+
                                 local flagged = false
                                 if CONFIG.useAttributes and dist <= CONFIG.range then
                                     local attrInterval = earlyOn and 0.05 or 0.1
@@ -1225,8 +1337,8 @@ local function scanThreats(myRoot)
                                 end
 
                                 -- Early layer: a new attack animation or the
-                                -- first frames of an arm swing land before the
-                                -- normal swing threshold does.
+                                -- first frames of an arm or leg swing land
+                                -- before the normal swing threshold does.
                                 local windup, animGuess = false, false
                                 if earlyOn and dist <= CONFIG.range then
                                     animScan(info, now)
@@ -1235,35 +1347,66 @@ local function scanThreats(myRoot)
                                     animGuess = facing
                                         and dist <= math.min(CONFIG.range, 6)
                                         and now < (info.animUnknownUntil or 0)
-                                        and (armSpeed >= 2.5 or flagged or closing
+                                        and (limbSpeed >= 2.5 or flagged or closing
                                             or CONFIG.earlyMode >= 2)
                                 end
 
                                 local earlyNeed = math.max(4, CONFIG.armThreshold * 0.45)
-                                -- Running swings the arms hard enough to look like
-                                -- a punch. While the attacker is moving, ask for
-                                -- most of the normal threshold; standing still
-                                -- keeps the very early sensitivity.
+                                -- Running swings arms and legs hard enough to
+                                -- look like an attack. While the attacker is
+                                -- moving, ask for most of the normal threshold;
+                                -- standing still keeps the early sensitivity.
                                 if speed > 8 then
                                     earlyNeed = math.max(earlyNeed, CONFIG.armThreshold * 0.8)
                                 end
-                                local earlyArm = earlyOn and facing
+                                local earlyLimb = earlyOn and facing
                                     and dist <= CONFIG.range
-                                    and armSpeed >= earlyNeed
-                                    and armSpeed < CONFIG.armThreshold
+                                    and limbSpeed >= earlyNeed
+                                    and limbSpeed < CONFIG.armThreshold
+
+                                -- Remember this attacker is actually mid-attack.
+                                -- Every Hit's guard may only keep weaving inside
+                                -- this window; a player who is merely standing
+                                -- nearby never causes a dodge tap.
+                                if earlyOn and dist <= CONFIG.range then
+                                    if windup then
+                                        local len = info.attackLen or 0
+                                        local hold = 0.5
+                                        if len >= 0.2 and len <= 2.5 then
+                                            hold = math.max(0.5, len + 0.15)
+                                        end
+                                        H.noteAttack(char, now, (info.attackAt or now) + hold)
+                                    elseif limbSpeed >= CONFIG.armThreshold then
+                                        H.noteAttack(char, now, now + 0.45)
+                                    elseif earlyLimb then
+                                        H.noteAttack(char, now, now + 0.35)
+                                    elseif animGuess then
+                                        local ulen = info.animUnknownLen or 0
+                                        local hold = 0.5
+                                        if ulen >= 0.2 and ulen <= 2.5 then
+                                            hold = math.max(0.5, ulen + 0.15)
+                                        end
+                                        H.noteAttack(char, now,
+                                            (info.animUnknownAt or now) + hold)
+                                    elseif flagged or closing then
+                                        H.noteAttack(char, now, now + 0.35)
+                                    end
+                                end
 
                                 local always = false
                                 if earlyOn and CONFIG.earlyMode >= 3 and facing
-                                    and not windup and not earlyArm and not animGuess
+                                    and not windup and not earlyLimb and not animGuess
                                     and not flagged and not closing
-                                    and not S.pendingByChar[char] then
+                                    and not S.pendingByChar[char]
+                                    and (S.attackActiveUntil[char] or 0) > now then
                                     if dist <= CONFIG.range then
                                         local lastAlways = S.pressureAt[char]
                                         -- A tap every 0.2s keeps the character
                                         -- stuck in the weave animation and
                                         -- wastes the dodge that should cover
                                         -- the real hit. One tap every 0.5s
-                                        -- leaves time to act between taps.
+                                        -- leaves time to act between taps, and
+                                        -- only while this attacker is attacking.
                                         local alwaysGap = math.max(0.5,
                                             math.min(CONFIG.cooldown + 0.2, 0.8))
                                         always = not lastAlways
@@ -1278,7 +1421,7 @@ local function scanThreats(myRoot)
                                         danger = 6
                                         -- The clip starts with the swing. Its
                                         -- length gives a decent first estimate
-                                        -- of when the hitbox opens; the arm
+                                        -- of when the hitbox opens; the limb
                                         -- speed below tightens it if needed.
                                         local len = info.attackLen or 0
                                         local lead = 0.2
@@ -1288,10 +1431,10 @@ local function scanThreats(myRoot)
                                         if info.attackHeavy then lead = lead + 0.04 end
                                         impactAt = math.max(now,
                                             (info.attackAt or now) + lead)
-                                    elseif armSpeed >= CONFIG.armThreshold then
+                                    elseif limbSpeed >= CONFIG.armThreshold then
                                         danger = 4
                                         impactAt = now + 0.04
-                                    elseif earlyArm then
+                                    elseif earlyLimb then
                                         danger = 3
                                         impactAt = now + 0.08
                                     elseif animGuess then
@@ -1327,12 +1470,14 @@ local function scanThreats(myRoot)
                                     root = info.root,
                                     pos = epos,
                                     dist = dist,
-                                    armSpeed = armSpeed,
+                                    armSpeed = limbSpeed,
+                                    legSpeed = legSpeed,
+                                    limbSpeed = limbSpeed,
                                     speed = speed,
                                     closing = closing,
                                     flagged = flagged,
                                     windup = windup,
-                                    earlyArm = earlyArm,
+                                    earlyArm = earlyLimb,
                                     animGuess = animGuess,
                                     always = always,
                                     danger = danger,
@@ -1376,28 +1521,29 @@ end
 -- dodging
 -- ---------------------------------------------------------------------------
 
-local GLOBAL_DODGE_GAP = 0.12
--- The weave grants i-frames for about a quarter second starting on the key
--- press. Dodges are therefore aimed at the hit window, roughly 0.125s before
--- it opens, which also absorbs a little latency.
-local WEAVE_TIME = 0.25
-local WEAVE_LOCK = 0.3
-local HIT_LEAD = WEAVE_TIME * 0.5
-
--- The game dodges with Q (left), E (right) and F (back). Any mix of the
--- three can be enabled. Normal hits alternate sides; lunges, finishers and
--- grabs prefer the back dodge.
-local DODGE_DIRS = { "left", "right", "back" }
-local DODGE_DIR_WAYS = { left = 1, right = 2, back = 3 }
-local DODGE_WAY_KEYS = { [1] = VK.q, [2] = VK.e, [3] = VK.f }
+local DODGE = {
+    gap = 0.12,
+    -- The weave grants i-frames for about a quarter second starting on the key
+    -- press. Dodges are therefore aimed at the hit window, roughly 0.125s
+    -- before it opens, which also absorbs a little latency.
+    weaveTime = 0.25,
+    lock = 0.3,
+    hitLead = 0.25 * 0.5,
+    -- The game dodges with Q (left), E (right) and F (back). Any mix of the
+    -- three can be enabled. Normal hits alternate sides; lunges, finishers
+    -- and grabs prefer the back dodge.
+    dirs = { "left", "right", "back" },
+    dirWays = { left = 1, right = 2, back = 3 },
+    wayKeys = { [1] = VK.q, [2] = VK.e, [3] = VK.f },
+}
 local dodgeCursor = 0
 
 local function enabledWays()
     local out = {}
-    for i = 1, #DODGE_DIRS do
-        local name = DODGE_DIRS[i]
+    for i = 1, #DODGE.dirs do
+        local name = DODGE.dirs[i]
         if CONFIG.directions[name] then
-            out[#out + 1] = DODGE_DIR_WAYS[name]
+            out[#out + 1] = DODGE.dirWays[name]
         end
     end
     if #out == 0 then out[1] = 3 end
@@ -1423,7 +1569,7 @@ local function pickDodge(threat, way)
         return CONFIG.customKey, 0
     end
     way = sanitizeWay(way)
-    return DODGE_WAY_KEYS[way] or VK.f, way
+    return DODGE.wayKeys[way] or VK.f, way
 end
 
 local function releaseCodeNow(code)
@@ -1442,9 +1588,12 @@ end
 
 -- Press the dodge key. Timing is decided by the caller: packet/style windows
 -- and the animation estimate both queue through queueDodge below.
-local function dodgeNow(reason, threat, force, ignoreWeave, way)
+local function dodgeNow(reason, threat, force, ignoreWeave, way, allowUnarmed)
     if S.cleaned then return false end
     if not S.running and not force then return false end
+    -- Last line of defence: no weapon out means Q/E/F are parkour keys.
+    -- Only a grab escape (the player is already held) may press them unarmed.
+    if not allowUnarmed and not armedForDodge() then return false end
     local now = tick()
     if not force and now < S.cooldownUntil then return false end
     if not ignoreWeave and now < S.weaveUntil then return false end
@@ -1471,7 +1620,7 @@ local function dodgeNow(reason, threat, force, ignoreWeave, way)
     -- Frame-loop release instead of a sleeping thread per dodge.
     S.pendingReleases[#S.pendingReleases + 1] = { code = code, at = now + hold }
 
-    S.weaveUntil = now + WEAVE_LOCK
+    S.weaveUntil = now + DODGE.lock
     S.lastDodgeAt = now
     S.dodges = S.dodges + 1
     S.lastReason = reason
@@ -1502,7 +1651,7 @@ local function dodgeNow(reason, threat, force, ignoreWeave, way)
         else
             S.suppressed[threat.char] = now + CONFIG.cooldown
         end
-        S.cooldownUntil = now + math.min(GLOBAL_DODGE_GAP, CONFIG.cooldown)
+        S.cooldownUntil = now + math.min(DODGE.gap, CONFIG.cooldown)
     else
         S.cooldownUntil = now + CONFIG.cooldown
     end
@@ -1511,6 +1660,9 @@ local function dodgeNow(reason, threat, force, ignoreWeave, way)
     end
     for model, t in pairs(S.pressureAt) do
         if now - t > 5 then S.pressureAt[model] = nil end
+    end
+    for model, t in pairs(S.attackActiveUntil) do
+        if now >= t then S.attackActiveUntil[model] = nil end
     end
     return true
 end
@@ -1630,13 +1782,19 @@ local function processPending(now)
                         -- turned, so only use it to filter far-away swings.
                         local okFacing = aimed or dist <= 6 or entry.series
                             or entry.reason == "hit" or entry.reason == "grab"
-                        if dist <= CONFIG.range + 4 and okFacing then
+                        -- Attack dodges are dropped if the local player put
+                        -- the Tool away while the attack was winding up. Grab
+                        -- escapes still fire because a grab does not care
+                        -- whether Fists are out.
+                        local armed = entry.reason == "grab" or armedForDodge()
+                        if armed and dist <= CONFIG.range + 4 and okFacing then
                             dodgeNow(entry.reason, {
                                 name = threat and threat.name or char.Name,
                                 char = char,
                                 root = root,
                                 dist = dist,
-                            }, entry.force, entry.ignoreWeave, entry.way)
+                            }, entry.force, entry.ignoreWeave, entry.way,
+                                entry.reason == "grab")
                         end
                     end
                 end
@@ -1657,6 +1815,9 @@ local function processPending(now)
         end
         for key, at in pairs(S.packetSeen) do
             if now - at > 5 then S.packetSeen[key] = nil end
+        end
+        for char, untilT in pairs(S.attackActiveUntil) do
+            if now >= untilT then S.attackActiveUntil[char] = nil end
         end
     end
 end
@@ -1693,6 +1854,7 @@ local function panic()
     for _, id in ipairs({
         "fitd_on", "fitd_stamina", "fitd_climb", "fitd_ijump",
         "fitd_noclip", "fitd_speed_on", "fitd_jump_on", "fitd_fly",
+        "fitd_aim",
     }) do
         setValue(id, false)
     end
@@ -1733,6 +1895,12 @@ local function combatTick(now)
     end
 
     if not S.running then return end
+    -- Q/E/F are parkour inputs while no Tool is equipped; pressing them from
+    -- auto-dodge was what looked like random jumps/flips near other players.
+    if not armedForDodge() then
+        S.status = "watching (no tool)"
+        return
+    end
 
     local instant = CONFIG.earlyMode <= 1
     for i = 1, #cues do
@@ -1758,7 +1926,7 @@ local function combatTick(now)
                     if threat.closing and CONFIG.directions.back then
                         way = 3
                     end
-                    local at = threat.impactAt - (HIT_LEAD + pingSeconds())
+                    local at = threat.impactAt - (DODGE.hitLead + pingSeconds())
                     queueDodge(threat, at, reason, {
                         force = CONFIG.earlyMode >= 3,
                         way = way,
@@ -1788,17 +1956,26 @@ local function healthTick(now)
         return
     end
 
-    local damaged = S.myHealth ~= nil and hp < S.myHealth - 0.5
+    local prevHp = S.myHealth
+    local damaged = prevHp ~= nil and hp < prevHp - 0.5
     S.myHealth = hp
 
-    if damaged and CONFIG.reactOnHit and S.running then
+    if damaged then
         local root = getRoot(char)
-        if root then
+        local near = nil
+        if root and (CONFIG.noFall or (CONFIG.reactOnHit and S.running)) then
             scanThreats(root)
-            local near = S.nearest
-            if near and near.dist <= CONFIG.range + 3 then
-                dodgeNow("hit", { name = near.name }, true)
-            end
+            near = S.nearest
+        end
+        local inCombat = near ~= nil and near.dist <= CONFIG.range + 3
+        if CONFIG.noFall and now <= (S.fallRecentUntil or 0) and not inCombat then
+            -- Just landed from a high fall and nobody is fighting us: put the
+            -- health back before the game's fall damage can stick.
+            pcall(function() hum.Health = prevHp end)
+            S.myHealth = prevHp
+            S.status = "no fall damage"
+        elseif CONFIG.reactOnHit and S.running and inCombat and armedForDodge() then
+            dodgeNow("hit", { name = near.name }, true)
         end
     end
 end
@@ -1807,17 +1984,19 @@ end
 -- movement / defense features
 -- ---------------------------------------------------------------------------
 
-local STAMINA_WORDS = { "stamina", "stam", "energy", "endurance" }
-local STAMINA_MAX_NAMES = {
+local NAMES = {}
+
+NAMES.stamina = { "stamina", "stam", "energy", "endurance" }
+NAMES.staminaMax = {
     "MaxStamina", "StaminaMax", "MaxEnergy", "EnergyMax",
     "MaxEndurance", "EnduranceMax", "Max", "Maximum",
 }
-local GRAB_WORDS = { "grab", "hold", "grip", "carry", "attach", "grabhold" }
+NAMES.grab = { "grab", "hold", "grip", "carry", "attach", "grabhold" }
 
 local function isStaminaName(name)
     local low = string.lower(tostring(name))
-    for i = 1, #STAMINA_WORDS do
-        if string.find(low, STAMINA_WORDS[i], 1, true) then
+    for i = 1, #NAMES.stamina do
+        if string.find(low, NAMES.stamina[i], 1, true) then
             return true
         end
     end
@@ -1827,8 +2006,8 @@ end
 local function maxStaminaFor(value)
     local parent = value.Parent
     if not parent then return nil end
-    for i = 1, #STAMINA_MAX_NAMES do
-        local other = parent:FindFirstChild(STAMINA_MAX_NAMES[i])
+    for i = 1, #NAMES.staminaMax do
+        local other = parent:FindFirstChild(NAMES.staminaMax[i])
         if other and (other:IsA("NumberValue") or other:IsA("IntValue")) then
             local ok, num = pcall(function() return other.Value end)
             if ok and type(num) == "number" and num > 0 then
@@ -1857,8 +2036,8 @@ end
 
 local function freezeStaminaAttribute(holder, key, current)
     local max = nil
-    for i = 1, #STAMINA_MAX_NAMES do
-        local other = holder:GetAttribute(STAMINA_MAX_NAMES[i])
+    for i = 1, #NAMES.staminaMax do
+        local other = holder:GetAttribute(NAMES.staminaMax[i])
         if type(other) == "number" and other > 0 then
             max = other
             break
@@ -2193,17 +2372,24 @@ local function antiGrabBreakTick(now)
     if hum.Sit then return end
 
     local grabbed = hum.PlatformStand == true
+    local hard = grabbed
     local okState, state = pcall(function() return hum:GetState() end)
     if okState and (state == Enum.HumanoidStateType.Physics
         or state == Enum.HumanoidStateType.PlatformStanding) then
         grabbed = true
+        hard = true
     end
 
     -- Walking every descendant and calling IsA on each is the expensive part
     -- of this check. Only run it when the cheap humanoid state looks grabbed,
     -- plus a slow heartbeat scan for scripted holds that leave the state
     -- normal. Matcha pays a bridge call per IsA, so its fallback scan is rarer.
-    if grabbed or now - (S.lastGrabDesc or 0) >= (IS_MATCHA and 1.5 or 0.5) then
+    -- The descendant heuristic is only trusted with a weapon out: a seat, a
+    -- held tool or the game's own scripting can leave a weld behind, and a
+    -- false "grabbed" used to press Q/E/F (parkour keys) while unarmed.
+    local armed = armedForDodge()
+    if (grabbed or now - (S.lastGrabDesc or 0) >= (IS_MATCHA and 1.5 or 0.5))
+        and (hard or armed) then
         S.lastGrabDesc = now
         local okDesc, desc = pcall(function() return char:GetDescendants() end)
         if okDesc and type(desc) == "table" then
@@ -2220,8 +2406,8 @@ local function antiGrabBreakTick(now)
                     or obj:IsA("BodyGyro") or obj:IsA("RopeConstraint")
                     or obj:IsA("BallSocketConstraint") then
                     local low = string.lower(obj.Name)
-                    for w = 1, #GRAB_WORDS do
-                        if string.find(low, GRAB_WORDS[w], 1, true) then
+                    for w = 1, #NAMES.grab do
+                        if string.find(low, NAMES.grab[w], 1, true) then
                             grabbed = true
                             pcall(function() obj:Destroy() end)
                             break
@@ -2238,13 +2424,192 @@ local function antiGrabBreakTick(now)
     pcall(function() root.Anchored = false end)
     pcall(function() root.AssemblyLinearVelocity = Vector3.new(0, 0, 0) end)
 
-    if now - S.lastGrabEscape >= 0.5 and not S.typingNow then
+    if (hard or armed) and now - S.lastGrabEscape >= 0.5 and not S.typingNow then
         S.lastGrabEscape = now
         local code = pickDodge(nil)
         pcall(function() keypress(code) end)
         S.pendingReleases[#S.pendingReleases + 1] = { code = code, at = now + 0.12 }
     end
     S.status = "anti-grab escape"
+end
+
+-- ---------------------------------------------------------------------------
+-- no fall damage + aim lock
+-- ---------------------------------------------------------------------------
+
+H.FALL_SPEED_CAP = 42
+H.FALL_DAMAGE_WINDOW = 0.7
+
+function H.disableNoFall()
+    local hum = S.fallHum
+    S.fallHum = nil
+    S.fallApplyAt = 0
+    S.fallPeakVy = 0
+    S.fallRecentUntil = 0
+    if hum then
+        pcall(function() hum:SetStateEnabled(Enum.HumanoidStateType.FallingDown, true) end)
+    end
+end
+
+function H.noFallTick(now)
+    if S.flyActive then return end
+    if now - (S.lastFallCheck or 0) < (IS_MATCHA and 0.08 or 0.03) then return end
+    S.lastFallCheck = now
+
+    local char = myChar()
+    local hum = getHumanoid(char)
+    local root = getRoot(char)
+    if not char or not hum or not root then return end
+
+    -- Block the knockdown state used by hard landings. Re-issue rarely in
+    -- case the game resets state flags.
+    if S.fallHum ~= hum or now - (S.fallApplyAt or 0) > 3 then
+        S.fallHum = hum
+        S.fallApplyAt = now
+        pcall(function() hum:SetStateEnabled(Enum.HumanoidStateType.FallingDown, false) end)
+    end
+
+    local okState, state = pcall(function() return hum:GetState() end)
+    local airborne = okState and (state == Enum.HumanoidStateType.Freefall
+        or state == Enum.HumanoidStateType.Jumping)
+    local vel = nil
+    local okVel, v = pcall(function() return root.AssemblyLinearVelocity end)
+    if okVel and v then vel = v end
+    local vy = vel and vel.Y or 0
+
+    if airborne then
+        if vy < -20 then
+            if vy < (S.fallPeakVy or 0) then S.fallPeakVy = vy end
+            S.fallRecentUntil = now + 0.5
+        end
+        -- Terminal-velocity cap: a landing can never be fast enough to cross
+        -- the game's fall-damage threshold.
+        if vy < -H.FALL_SPEED_CAP and vel then
+            pcall(function()
+                root.AssemblyLinearVelocity = Vector3.new(vel.X, -H.FALL_SPEED_CAP, vel.Z)
+            end)
+        end
+    else
+        if (S.fallPeakVy or 0) < -28 then
+            S.fallRecentUntil = now + H.FALL_DAMAGE_WINDOW
+        end
+        S.fallPeakVy = 0
+    end
+end
+
+-- Aim Lock: the camera points at whichever of a target's head, torso or arm
+-- parts is closest to the crosshair. Parts come straight from the character
+-- model in workspace (the same data the game's own hit detection sees), so no
+-- process memory reading is needed on Matcha.
+H.AIM_PART_NAMES = {
+    "Head", "UpperTorso", "Torso",
+    "RightUpperArm", "LeftUpperArm", "Right Arm", "Left Arm",
+    "RightLowerArm", "LeftLowerArm", "RightHand", "LeftHand",
+}
+H.AIM_MIN_DOT = 0.45
+H.lastAimAt = 0
+
+function H.aimTick(now)
+    if not CONFIG.aimLock or S.panic then
+        S.aimTarget = nil
+        return
+    end
+    if now - H.lastAimAt < (IS_MATCHA and 0.08 or 0.03) then return end
+    H.lastAimAt = now
+    if S.typingNow then return end
+
+    local ctor = CFrame and CFrame.new
+    if type(ctor) ~= "function" then return end
+    local char = myChar()
+    if not char or not armedForDodge() then
+        S.aimTarget = nil
+        return
+    end
+    local cam = workspace.CurrentCamera
+    if not cam then return end
+    local camCf = cam.CFrame
+    if not camCf then return end
+    local camPos = camCf.Position
+    local look = camCf.LookVector
+    if not camPos or not look then return end
+
+    local okPlayers, list = pcall(function() return Players:GetPlayers() end)
+    if not okPlayers or type(list) ~= "table" then return end
+
+    local maxDist = CONFIG.aimRange
+    local nearLimit2 = (maxDist + 4) * (maxDist + 4)
+    local bestDot, bestPos, bestName, bestPart, bestChar = nil, nil, nil, nil, nil
+    for i = 1, #list do
+        local pl = list[i]
+        if pl ~= LP then
+            local target = pl.Character
+            if target and target ~= char then
+                local root = getRoot(target)
+                local rpos = root and root.Position
+                if rpos then
+                    local rdx, rdy, rdz = rpos.X - camPos.X, rpos.Y - camPos.Y, rpos.Z - camPos.Z
+                    if rdx * rdx + rdy * rdy + rdz * rdz <= nearLimit2 then
+                        local thum = getHumanoid(target)
+                        local alive = true
+                        if thum then
+                            local okHp, hp = pcall(function() return thum.Health end)
+                            if okHp and type(hp) == "number" and hp <= 0 then alive = false end
+                        end
+                        if alive then
+                            for p = 1, #H.AIM_PART_NAMES do
+                                local okPart, part = pcall(function()
+                                    return target:FindFirstChild(H.AIM_PART_NAMES[p])
+                                end)
+                                if okPart and part then
+                                    local okBase, isPart = pcall(function()
+                                        return part:IsA("BasePart")
+                                    end)
+                                    if okBase and isPart then
+                                        local okPos, pos = pcall(function() return part.Position end)
+                                        if okPos and pos then
+                                            local dx, dy, dz = pos.X - camPos.X,
+                                                pos.Y - camPos.Y, pos.Z - camPos.Z
+                                            local len = math.sqrt(dx * dx + dy * dy + dz * dz)
+                                            if len > 0.05 and len <= maxDist then
+                                                local dot = (dx * look.X + dy * look.Y
+                                                    + dz * look.Z) / len
+                                                if dot >= H.AIM_MIN_DOT
+                                                    and (not bestDot or dot > bestDot) then
+                                                    bestDot = dot
+                                                    bestPos = pos
+                                                    bestName = pl.Name
+                                                    bestPart = H.AIM_PART_NAMES[p]
+                                                    bestChar = target
+                                                end
+                                            end
+                                        end
+                                    end
+                                end
+                            end
+                        end
+                    end
+                end
+            end
+        end
+    end
+
+    if not bestPos then
+        S.aimTarget = nil
+        return
+    end
+    local okSet = pcall(function()
+        cam.CFrame = ctor(camPos, bestPos)
+    end)
+    if okSet then
+        local t = S.aimTarget
+        if not t then
+            t = {}
+            S.aimTarget = t
+        end
+        t.name = bestName
+        t.part = bestPart
+        t.char = bestChar
+    end
 end
 
 local function characterChanged(char)
@@ -2264,6 +2629,15 @@ local function characterChanged(char)
     S.lastClimbAt = 0
     S.ragdollHum = nil
     S.ragdollApplyAt = 0
+    S.attackActiveUntil = {}
+    S.aimTarget = nil
+    S.armed = nil
+    S.armedAt = nil
+    S.lastFallCheck = 0
+    S.fallHum = nil
+    S.fallApplyAt = 0
+    S.fallPeakVy = 0
+    S.fallRecentUntil = 0
     S.pending = {}
     S.pendingByChar = {}
     S.lastFireAt = {}
@@ -2303,6 +2677,11 @@ local function movementTick(now)
         infiniteJumpTick(now)
     else
         S.spaceDown = false
+    end
+    if CONFIG.noFall then
+        H.noFallTick(now)
+    elseif S.fallHum ~= nil or (S.fallPeakVy or 0) ~= 0 then
+        H.disableNoFall()
     end
     if CONFIG.antiRagdoll then antiRagdollTick(now) end
     if CONFIG.antiGrab then antiGrabBreakTick(now) end
@@ -2463,14 +2842,16 @@ end
 -- Attacks that are always best dodged backwards, from the reference script's
 -- per-style overrides. Street Fighter's 4th M1 and 2nd heavy corner the player,
 -- and Martial Artist's 2nd heavy is a committed lunge.
-local STYLE_BACK_OVERRIDES = {
+local STYLE_RULES = {}
+
+STYLE_RULES.back = {
     ["Street Fighter"] = { M1 = { [4] = true }, Heavy = { [2] = true } },
     ["Martial Artist"] = { Heavy = { [2] = true } },
 }
 
 -- These styles have known safe moves; the knock-away distance on their tables
 -- is not a reliable "must go back" signal.
-local STYLE_KNOWN = {
+STYLE_RULES.known = {
     ["Basic"] = true,
     ["Martial Artist"] = true,
     ["Skilled Fighter"] = true,
@@ -2487,7 +2868,7 @@ local function nativeWay(threat, kindName, index)
     local entry, styleName = styleEntryFor(threat)
     local name = styleName or (entry and styles and styles.Default)
 
-    local overrides = name and STYLE_BACK_OVERRIDES[name]
+    local overrides = name and STYLE_RULES.back[name]
     local byKind = overrides and overrides[kindName]
     if byKind and byKind[index] then way = 3 end
 
@@ -2496,7 +2877,7 @@ local function nativeWay(threat, kindName, index)
         if ok and type(mov) == "table" then
             if mov.lunge or mov.finish then
                 way = 3
-            elseif not STYLE_KNOWN[name] and mov.knock
+            elseif not STYLE_RULES.known[name] and mov.knock
                 and mov.knock.way == "Away"
                 and (tonumber(mov.knock.distance) or 0) >= 3 then
                 way = 3
@@ -2509,7 +2890,7 @@ local function nativeWay(threat, kindName, index)
     return sanitizeWay(way)
 end
 
--- Schedule every active window in the swing. The key is pressed HIT_LEAD
+-- Schedule every active window in the swing. The key is pressed DODGE.hitLead
 -- before the window opens, so the weave i-frames cover the hitbox instead of
 -- expiring during the wind-up.
 local function scheduleCombat(threat, kind, index)
@@ -2520,7 +2901,7 @@ local function scheduleCombat(threat, kind, index)
     if idx < 1 then idx = 1 end
     local starts = nativeWindows(threat, kindName, idx)
     local way = nativeWay(threat, kindName, idx)
-    local lead = HIT_LEAD + pingSeconds()
+    local lead = DODGE.hitLead + pingSeconds()
     local force = CONFIG.earlyMode >= 3
     local count = 0
 
@@ -2534,6 +2915,11 @@ local function scheduleCombat(threat, kind, index)
                 count = count + 1
             end
         end
+        if count > 0 then
+            -- Every Hit's guard may keep weaving until the last style window
+            -- has passed; it never starts from proximity alone.
+            H.noteAttack(threat.char, now, now + (starts[#starts] or 0) + 0.35)
+        end
     else
         -- No style table: the swing packet is sent at the start of the clip.
         -- Light hits connect around 0.25s, heavies a bit later; 0.12s leaves
@@ -2546,6 +2932,7 @@ local function scheduleCombat(threat, kind, index)
             guess = true,
         }) then
             count = 1
+            H.noteAttack(threat.char, now, now + delay + 0.35)
         end
     end
 
@@ -2561,7 +2948,7 @@ end
 local function scheduleGrab(threat, kind)
     local now = tick()
     local window = kind == 2 and 0.199 or 0.2
-    local at = now + math.max(0.02, window - HIT_LEAD - pingSeconds())
+    local at = now + math.max(0.02, window - DODGE.hitLead - pingSeconds())
     local way = CONFIG.directions.back and 3 or nil
     S.grabDodgeUntil = now + 0.3
     if not S.running then
@@ -2595,6 +2982,8 @@ local function onCombatSwung(dat)
     -- A swing right next to you is a threat even if the attacker is facing
     -- away; farther swings only count when they are actually aimed at you.
     if not isFacingMe(threat.root) and threat.dist > 5 then return end
+    -- No weapon out means no dodge keys: Q/E/F would trigger parkour instead.
+    if not armedForDodge() then return end
 
     if CONFIG.earlyMode <= 1 then
         dodgeNow("packet", threat)
@@ -2623,6 +3012,9 @@ local function onGrabTried(dat)
     local threat = threatFromEntity(id, maxDist)
     if not threat or threat.dist > maxDist then return end
     if not isFacingMe(threat.root) and threat.dist > 4 then return end
+    -- Same rule as attack dodges: do not press Q/E/F just because somebody
+    -- nearby used a grab while we have no weapon out.
+    if not armedForDodge() then return end
 
     scheduleGrab(threat, tonumber(dat.kind) or 1)
 end
@@ -2891,7 +3283,15 @@ local function drawThreat()
         return
     end
     local okScreen, sp, on = pcall(WorldToScreen, pos)
-    if not okScreen or not on or not sp then
+    if not okScreen or not on or type(sp) ~= "table" then
+        hideThreat()
+        return
+    end
+    -- NaN/inf screen coordinates can hard-crash some executors' Drawing API.
+    if type(sp.X) ~= "number" or type(sp.Y) ~= "number"
+        or sp.X ~= sp.X or sp.Y ~= sp.Y
+        or sp.X == math.huge or sp.X == -math.huge
+        or sp.Y == math.huge or sp.Y == -math.huge then
         hideThreat()
         return
     end
@@ -2980,6 +3380,9 @@ local function readWidgets()
     CONFIG.jumpPower = widgetNumber("fitd_jump", DEFAULTS.jump, 50, 250)
     CONFIG.fly = getValue("fitd_fly", DEFAULTS.fly) == true
     CONFIG.flySpeed = widgetNumber("fitd_flyspeed", DEFAULTS.flySpeed, 20, 200)
+    CONFIG.aimLock = getValue("fitd_aim", DEFAULTS.aim) == true
+    CONFIG.aimRange = widgetNumber("fitd_aim_range", DEFAULTS.aimRange, 6, 60)
+    CONFIG.noFall = getValue("fitd_nofall", DEFAULTS.noFall) == true
 end
 
 local function syncToggle()
@@ -3042,6 +3445,9 @@ local function currentConfig()
         jumpPower = CONFIG.jumpPower,
         fly = CONFIG.fly,
         flySpeed = CONFIG.flySpeed,
+        aimLock = CONFIG.aimLock,
+        aimRange = CONFIG.aimRange,
+        noFallDamage = CONFIG.noFall,
     }
 end
 
@@ -3098,12 +3504,16 @@ local function resetSettings()
     setValue("fitd_jump", FACTORY.jump)
     setValue("fitd_fly", FACTORY.fly)
     setValue("fitd_flyspeed", FACTORY.flySpeed)
+    setValue("fitd_aim", FACTORY.aim)
+    setValue("fitd_aim_range", FACTORY.aimRange)
+    setValue("fitd_nofall", FACTORY.noFall)
 
     stopFly()
     releaseSprint()
     restoreNoClip()
     restoreWalkSpeed()
     restoreJumpPower()
+    H.disableNoFall()
 
     CONFIG.packetDodge = FACTORY.packet
     CONFIG.antiGrab = FACTORY.antiGrab
@@ -3118,6 +3528,10 @@ local function resetSettings()
     CONFIG.jumpPower = FACTORY.jump
     CONFIG.fly = FACTORY.fly
     CONFIG.flySpeed = FACTORY.flySpeed
+    CONFIG.aimLock = FACTORY.aim
+    CONFIG.aimRange = FACTORY.aimRange
+    CONFIG.noFall = FACTORY.noFall
+    S.aimTarget = nil
 
     S.espColor = Color3.new(FACTORY.espColor[1], FACTORY.espColor[2], FACTORY.espColor[3])
     S.espAlpha = FACTORY.espColor[4]
@@ -3229,8 +3643,14 @@ end
 -- the overlay refreshes at ~20-30 Hz instead of every rendered frame. The
 -- state only changes on dodge events, which this rate still shows instantly.
 local function drawFrame(dt)
-    if not Overlay.ready then return end
     if type(dt) ~= "number" then dt = 0.016 end
+    if CONFIG.aimLock then
+        local okAim, aimErr = pcall(H.aimTick, tick())
+        if not okAim then
+            logThrottled("aim error: " .. tostring(aimErr))
+        end
+    end
+    if not Overlay.ready then return end
     local interval = IS_MATCHA and 0.05 or 0.033
     local acc = (S.drawAccum or 0) + dt
     if acc < interval then
@@ -3263,8 +3683,9 @@ local function buildTab(tab)
     dodge:Tip("Only used when Always Use Fixed Key is on")
     dodge:Combo("fitd_early", "Dodge Timing", { "Off", "Instant", "Timed", "Every Hit" }, DEFAULTS.early)
     dodge:Tip("Timed presses just before the hit window so the i-frames cover the punch")
-    dodge:Tip("Every Hit also taps while a player is close, between attacks")
+    dodge:Tip("Every Hit also keeps weaving while an attacker is actually attacking")
     dodge:Tip("Off and Instant keep the old predictive tap on the attack cue")
+    dodge:Tip("Attack dodges only press keys while a Tool like Fists is equipped")
     dodge:SliderInt("fitd_range", "Range (studs)", 4, 20, DEFAULTS.range)
     dodge:SliderInt("fitd_arm", "Swing Sensitivity", 10, 60, DEFAULTS.arm)
     dodge:Tip("Lower = dodges earlier (reads arm animation speed)")
@@ -3282,7 +3703,8 @@ local function buildTab(tab)
         dodge:Tip("Searches the game's own packet tables with getgc")
     end
     dodge:Button("Test Dodge Key", function()
-        dodgeNow("test", nil, true, true)
+        -- Explicit button press: allow it even without a weapon out.
+        dodgeNow("test", nil, true, true, nil, true)
     end)
 
     local defense = tab:Section("Defense", "Left")
@@ -3290,6 +3712,13 @@ local function buildTab(tab)
     defense:Tip("Dodges grabs the moment they are attempted")
     defense:Toggle("fitd_ragdoll", "Anti Ragdoll", DEFAULTS.antiRagdoll)
     defense:Tip("Cancels knockdown and ragdoll states")
+    defense:Toggle("fitd_nofall", "No Fall Damage", DEFAULTS.noFall)
+    defense:Tip("Caps fall speed, blocks hard-landing knockdown, refunds landing damage")
+    defense:Toggle("fitd_aim", "Aim Lock (Head, Torso, Arms)", DEFAULTS.aim)
+    defense:Tip("OFF by default. Snaps your camera onto nearby players - only while a weapon is out")
+    defense:Tip("Points the camera at the closest head/torso/arm part to your crosshair")
+    defense:Tip("Only while a Tool like Fists is equipped; legs and root are ignored")
+    defense:SliderInt("fitd_aim_range", "Aim Range (studs)", 6, 60, DEFAULTS.aimRange)
 
     local esp = tab:Section("ESP & HUD", "Right")
     esp:Toggle("fitd_esp", "Threat ESP", DEFAULTS.esp)
@@ -3440,6 +3869,9 @@ S.cleanup = function()
     restoreNoClip()
     restoreWalkSpeed()
     restoreJumpPower()
+    S.attackActiveUntil = {}
+    S.aimTarget = nil
+    H.disableNoFall()
 
     pcall(function()
         UI.RemoveTab(TAB_NAME)
