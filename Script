@@ -1,6 +1,15 @@
 -- fight in a town - auto dodge + threat ESP
 -- Matcha LuaVM. All settings live in the "fight in a town" tab.
 -- Based on the UnicornHub FITD auto-dodge script.
+-- v1.12 - loading splash: shows "ty for using my script" on screen for a few
+--        seconds, fades out and disappears (notify fallback when Drawing is
+--        unavailable).
+-- v1.11 - performance pass for Matcha: removed per-tick closure allocation
+--        from pcall'd engine reads/writes, animation, attribute, stamina,
+--        movement and Drawing overlay paths; cached clip/attribute name
+--        classification; idle scan throttles to ~12 Hz on Matcha; lazy cue
+--        lists; reused pending-dodge threat tables. Same features and dodge
+--        timing.
 -- v1.10 - unarmed guard everywhere: Q/E/F never get pressed without a
 --        weapon out (grab packets, anti-grab weld checks and the aim lock
 --        all follow the same rule) - only a real grab-hold escape may press
@@ -322,7 +331,7 @@ local CONFIG = {
 }
 
 local S = {
-    version = "1.10",
+    version = "1.12",
     config = nil,
     autoOn = DEFAULTS.on,
     running = false,
@@ -465,12 +474,25 @@ local function widgetNumber(id, fallback, min, max)
     return value
 end
 
+-- Shared pcall targets and small caches live on one table so the main chunk
+-- stays under Luau's 200-local register limit. Wrapping pcall targets in
+-- `function() ... end` literals on every call allocated a fresh closure per
+-- limb/track/attribute read - tens of thousands of closures a minute on
+-- Matcha, which showed up as GC stutter.
+local U = {}
+
 local function releaseAllKeys()
-    for _, code in ipairs({ VK.q, VK.e, VK.f }) do
-        pcall(function()
-            keyrelease(code)
-        end)
-    end
+    pcall(keyrelease, VK.q)
+    pcall(keyrelease, VK.e)
+    pcall(keyrelease, VK.f)
+end
+
+function U.usiIsKeyDown(service, key)
+    return service:IsKeyDown(key)
+end
+
+function U.uisFocusedTextBox()
+    return UserInputService:GetFocusedTextBox()
 end
 
 local KEY_FALLBACK = {
@@ -494,9 +516,7 @@ local function isKeyDown(code)
     end
     local key = KEY_FALLBACK[code]
     if key and UserInputService then
-        local ok, down = pcall(function()
-            return UserInputService:IsKeyDown(key)
-        end)
+        local ok, down = pcall(U.usiIsKeyDown, UserInputService, key)
         if ok then return down == true end
     end
     return false
@@ -512,9 +532,7 @@ end
 
 local function isTyping()
     if UserInputService and UserInputService.GetFocusedTextBox then
-        local ok, box = pcall(function()
-            return UserInputService:GetFocusedTextBox()
-        end)
+        local ok, box = pcall(U.uisFocusedTextBox)
         if ok then return box ~= nil end
     end
     return false
@@ -528,6 +546,8 @@ local Overlay = {
     hud = nil,
     threatBox = nil,
     threatText = nil,
+    splash = nil,
+    splashUntil = 0,
     drawings = {},
     ready = false,
 }
@@ -539,10 +559,18 @@ pcall(function()
     end
 end)
 
+function U.indexDrawing(d, k)
+    return d[k]
+end
+
+function U.setDrawing(d, k, v)
+    d[k] = v
+end
+
 local function wrapDrawing(d)
     local mt = {}
     mt.__index = function(_, k)
-        local ok, v = pcall(function() return d[k] end)
+        local ok, v = pcall(U.indexDrawing, d, k)
         if not ok then return nil end
         if type(v) == "function" then
             return function(_, ...) return v(d, ...) end
@@ -550,9 +578,9 @@ local function wrapDrawing(d)
         return v
     end
     mt.__newindex = function(_, k, v)
-        local ok = pcall(function() d[k] = v end)
+        local ok = pcall(U.setDrawing, d, k, v)
         if not ok and k == "FontSize" then
-            pcall(function() d.TextSize = v end)
+            pcall(U.setDrawing, d, "TextSize", v)
         end
     end
     return setmetatable({}, mt)
@@ -604,6 +632,21 @@ local function initDrawing()
     Overlay.drawings[#Overlay.drawings + 1] = box
     Overlay.drawings[#Overlay.drawings + 1] = text
 
+    local splash = newText()
+    if splash then
+        splash.Text = "ty for using my script"
+        splash.Center = true
+        splash.FontSize = 26
+        splash.Color = Color3.new(1, 1, 1)
+        splash.Outline = true
+        splash.Transparency = 1
+        splash.ZIndex = 400
+        splash.Visible = false
+        Overlay.splash = splash
+        Overlay.drawings[#Overlay.drawings + 1] = splash
+    end
+    Overlay.splashUntil = tick() + 4
+
     Overlay.ready = true
     return true
 end
@@ -630,6 +673,97 @@ local function partVelocity(p)
     return p.AssemblyLinearVelocity or p.Velocity
 end
 
+-- Shared helper targets for pcall. Passing these to pcall instead of creating
+-- `function() ... end` literals avoids a fresh closure on every engine read,
+-- write and scan tick (heavy GC churn on Matcha's LuaVM).
+function U.objGetDescendants(obj)
+    return obj:GetDescendants()
+end
+function U.objIsA(obj, cls)
+    return obj:IsA(cls)
+end
+function U.objIsDescendantOf(obj, ancestor)
+    return obj:IsDescendantOf(ancestor)
+end
+function U.objDestroy(obj)
+    obj:Destroy()
+end
+function U.objFindAncestorOfClass(obj, cls)
+    return obj:FindFirstAncestorOfClass(cls)
+end
+function U.findChildObj(parent, name)
+    return parent:FindFirstChild(name)
+end
+function U.playerGetAttribute(pl, key)
+    return pl:GetAttribute(key)
+end
+function U.playerFromChar(char)
+    return Players:GetPlayerFromCharacter(char)
+end
+function U.waitForChildYield(parent, name, timeout)
+    return parent:WaitForChild(name, timeout)
+end
+function U.partSetCanCollide(part, value)
+    part.CanCollide = value
+end
+function U.partGetPosition(part)
+    return part.Position
+end
+function U.partSetVelocity(part, v)
+    part.AssemblyLinearVelocity = v
+end
+function U.humGetHealth(hum)
+    return hum.Health
+end
+function U.humSetHealth(hum, hp)
+    hum.Health = hp
+end
+function U.humGetState(hum)
+    return hum:GetState()
+end
+function U.humSetState(hum, state)
+    hum:ChangeState(state)
+end
+function U.humSetStateEnabled(hum, state, enabled)
+    hum:SetStateEnabled(state, enabled)
+end
+function U.humSetPlatformStand(hum, value)
+    hum.PlatformStand = value
+end
+function U.humSetJump(hum)
+    hum.Jump = true
+end
+function U.humSetWalkSpeed(hum, value)
+    hum.WalkSpeed = value
+end
+function U.humSetJumpPower(hum, value)
+    hum.JumpPower = value
+end
+function U.humSetUseJumpPower(hum, value)
+    hum.UseJumpPower = value
+end
+function U.rootGetVelocity(root)
+    return root.AssemblyLinearVelocity
+end
+function U.rootSetAnchored(root, value)
+    root.Anchored = value
+end
+function U.valueGet(obj)
+    return obj.Value
+end
+function U.valueSet(obj, v)
+    obj.Value = v
+end
+function U.holderSetAttribute(holder, key, v)
+    holder:SetAttribute(key, v)
+end
+function U.wsRaycast(ws, origin, dir)
+    return ws:Raycast(origin, dir)
+end
+function U.setCamLook(cam, ctor, camPos, bestPos)
+    cam.CFrame = ctor(camPos, bestPos)
+end
+
 local function getRoot(char)
     if not char then return nil end
     local r = char:FindFirstChild("HumanoidRootPart")
@@ -644,13 +778,19 @@ end
 
 -- Animator reads are all pcalled: Matcha builds and older game rigs may not
 -- expose the class, and a dead character can throw while being cleaned up.
+function U.humFindAnimator(hum)
+    return hum:FindFirstChildOfClass("Animator")
+end
+
+function U.humAnimatorProp(hum)
+    return hum.Animator
+end
+
 local function getAnimator(hum)
     if not hum then return nil end
-    local ok, animator = pcall(function()
-        return hum:FindFirstChildOfClass("Animator")
-    end)
+    local ok, animator = pcall(U.humFindAnimator, hum)
     if ok and animator then return animator end
-    ok, animator = pcall(function() return hum.Animator end)
+    ok, animator = pcall(U.humAnimatorProp, hum)
     if ok then return animator end
     return nil
 end
@@ -675,13 +815,19 @@ local NON_COMBAT_TOOLS = {
     "money", "map", "camera", "phone", "book", "ticket",
 }
 
+function U.findToolOfClass(char, cls)
+    return char:FindFirstChildOfClass(cls)
+end
+
+function U.getName(inst)
+    return inst.Name
+end
+
 function H.hasCombatTool(char)
     if not char then return false end
-    local ok, tool = pcall(function()
-        return char:FindFirstChildOfClass("Tool")
-    end)
+    local ok, tool = pcall(U.findToolOfClass, char, "Tool")
     if not ok or not tool then return false end
-    local okName, name = pcall(function() return tool.Name end)
+    local okName, name = pcall(U.getName, tool)
     if okName and type(name) == "string" then
         local low = string.lower(name)
         for i = 1, #NON_COMBAT_TOOLS do
@@ -914,8 +1060,8 @@ end
 -- caller that presses them must agree on "armed". Cache the check for a
 -- tenth of a second: asking the character for a Tool is a bridge call on
 -- Matcha, and dodge decisions fire in bursts.
-local function armedForDodge()
-    local now = tick()
+local function armedForDodge(now)
+    now = now or tick()
     if S.armedAt and now - S.armedAt < 0.1 then
         return S.armed == true
     end
@@ -968,23 +1114,61 @@ local function hasAnyWord(text, words)
     return false
 end
 
+WORDS.heavy = {
+    "heavy", "kick", "slam", "smash", "finisher", "grab", "throw",
+}
+
+-- Clip labels and attribute keys repeat every scan/animation event. Cache
+-- their word classification so string.lower/find only runs once per name.
+U.animLabelClass = {}
+U.animLabelHeavy = {}
+
+function U.classifyAnimLabel(label)
+    local cached = U.animLabelClass[label]
+    if cached ~= nil then return cached end
+    local kind = 0
+    if hasAnyWord(label, WORDS.anim) then
+        kind = 1
+    elseif hasAnyWord(label, WORDS.safe) then
+        kind = 2
+    end
+    if #U.animLabelClass > 128 then U.animLabelClass = {} end
+    U.animLabelClass[label] = kind
+    return kind
+end
+
+function U.isHeavyAnimLabel(label)
+    local cached = U.animLabelHeavy[label]
+    if cached ~= nil then return cached end
+    local heavy = hasAnyWord(label, WORDS.heavy)
+    if #U.animLabelHeavy > 128 then U.animLabelHeavy = {} end
+    U.animLabelHeavy[label] = heavy
+    return heavy
+end
+
 -- One pcall reads everything a track contributes (label, playhead, length).
 -- On Matcha every field read crosses the VM boundary, so three separate
--- pcalls per playing track added up quickly inside the attack scan.
+-- pcalls per playing track added up quickly inside the attack scan. The
+-- reader returns its values straight out of pcall so no closure is created
+-- for every track on every poll.
+function U.readAnimTrack(track)
+    local anim = track.Animation
+    local name, id = "", ""
+    if anim then
+        name = tostring(anim.Name or "")
+        id = tostring(anim.AnimationId or "")
+    end
+    local t = track.TimePosition
+    if type(t) ~= "number" then t = 0 end
+    local l = track.Length
+    if type(l) ~= "number" or l <= 0 then l = 0 end
+    return name .. " " .. id, t, l
+end
+
 local function animTrackLabel(track)
-    local name, id, tp, len = "", "", 0, 0
-    pcall(function()
-        local anim = track.Animation
-        if anim then
-            name = tostring(anim.Name or "")
-            id = tostring(anim.AnimationId or "")
-        end
-        local t = track.TimePosition
-        if type(t) == "number" then tp = t end
-        local l = track.Length
-        if type(l) == "number" and l > 0 then len = l end
-    end)
-    return name .. " " .. id, tp, len
+    local ok, label, tp, len = pcall(U.readAnimTrack, track)
+    if not ok then return "", 0, 0 end
+    return label, tp, len
 end
 
 -- GetPlayingAnimationTracks is a C++ boundary call, so throttle it. A track
@@ -1004,18 +1188,34 @@ local function setAnimSignal(info, track, now, label, len, tp)
     -- Polling can notice a clip a few frames late. TimePosition dates the
     -- clip, so the impact estimate still lines up with the true swing start.
     local started = now - (tp or 0)
-    if hasAnyWord(label, WORDS.anim) then
+    local kind = U.classifyAnimLabel(label)
+    if kind == 1 then
         info.animAttackUntil = now + ANIM_SIGNAL_HOLD
         info.attackAt = started
         info.attackLen = len or 0
-        info.attackHeavy = hasAnyWord(label, {
-            "heavy", "kick", "slam", "smash", "finisher", "grab", "throw",
-        })
-    elseif not hasAnyWord(label, WORDS.safe) then
+        info.attackHeavy = U.isHeavyAnimLabel(label)
+    elseif kind == 0 then
         info.animUnknownUntil = now + ANIM_SIGNAL_HOLD
         info.animUnknownAt = started
         info.animUnknownLen = len or 0
     end
+end
+
+function U.onAnimPlayed(char, animator, track)
+    local info = charCache[char]
+    if info and info.animator == animator then
+        setAnimSignal(info, track, tick())
+    end
+end
+
+function U.safeAnimPlayed(char, animator, track)
+    pcall(U.onAnimPlayed, char, animator, track)
+end
+
+function U.connectAnimSignal(animator, char)
+    return animator.AnimationPlayed:Connect(function(track)
+        U.safeAnimPlayed(char, animator, track)
+    end)
 end
 
 -- AnimationPlayed fires the moment the track starts, before the next poll.
@@ -1031,19 +1231,14 @@ local function connectAnimator(char, animator)
         pcall(function() existing.conn:disconnect() end)
         animConns[char] = nil
     end
-    local ok, conn = pcall(function()
-        return animator.AnimationPlayed:Connect(function(track)
-            pcall(function()
-                local info = charCache[char]
-                if info and info.animator == animator then
-                    setAnimSignal(info, track, tick())
-                end
-            end)
-        end)
-    end)
+    local ok, conn = pcall(U.connectAnimSignal, animator, char)
     if ok and conn then
         animConns[char] = { conn = conn, animator = animator }
     end
+end
+
+function U.getPlayingTracks(animator)
+    return animator:GetPlayingAnimationTracks()
 end
 
 local function animScan(info, now)
@@ -1057,9 +1252,7 @@ local function animScan(info, now)
     if now - (info.animAt or 0) < ANIM_SCAN_INTERVAL then return end
     info.animAt = now
 
-    local ok, tracks = pcall(function()
-        return info.animator:GetPlayingAnimationTracks()
-    end)
+    local ok, tracks = pcall(U.getPlayingTracks, info.animator)
     if not ok or type(tracks) ~= "table" then
         info.animator = nil
         return
@@ -1104,8 +1297,8 @@ local function animScan(info, now)
     info.animLast = now
 end
 
-local function charInfo(char)
-    local now = tick()
+local function charInfo(char, now)
+    now = now or tick()
     local old = charCache[char]
     if old then
         if old.root.Parent ~= nil and (now - old.at) < 2 then
@@ -1151,8 +1344,8 @@ end
 
 local lastCharPrune = 0
 
-local function pruneCache()
-    local now = tick()
+local function pruneCache(now)
+    now = now or tick()
     if now - lastCharPrune < 5 then return end
     lastCharPrune = now
     for k, c in pairs(charCache) do
@@ -1168,37 +1361,58 @@ local function pruneCache()
     end
 end
 
-local function checkFlags(char, hum, pl, root)
-    local tool = nil
-    pcall(function() tool = char:FindFirstChildOfClass("Tool") end)
-    for _, holder in ipairs({ char, hum, pl, root, tool }) do
-        if holder then
-            local okAttr, attrs = pcall(function() return holder:GetAttributes() end)
-            if okAttr and type(attrs) == "table" then
-                for k, v in pairs(attrs) do
-                    -- Number 0 is truthy in Lua; a zeroed cooldown/timer
-                    -- attribute must not look like an active attack.
-                    if v ~= nil and v ~= false and v ~= 0 and v ~= "" then
-                        local low = string.lower(tostring(k))
-                        local ignored = false
-                        for w = 1, #WORDS.ignore do
-                            if string.find(low, WORDS.ignore[w], 1, true) then
-                                ignored = true
-                                break
-                            end
-                        end
-                        if not ignored then
-                            for w = 1, #WORDS.attack do
-                                if string.find(low, WORDS.attack[w], 1, true) then
-                                    return true
-                                end
-                            end
-                        end
-                    end
-                end
+function U.getAttrs(holder)
+    return holder:GetAttributes()
+end
+
+U.attrKeyVerdict = {}
+
+function U.attrKeyIsAttack(key)
+    local cached = U.attrKeyVerdict[key]
+    if cached ~= nil then return cached end
+    local low = string.lower(tostring(key))
+    local ignored = false
+    for w = 1, #WORDS.ignore do
+        if string.find(low, WORDS.ignore[w], 1, true) then
+            ignored = true
+            break
+        end
+    end
+    local verdict = false
+    if not ignored then
+        for w = 1, #WORDS.attack do
+            if string.find(low, WORDS.attack[w], 1, true) then
+                verdict = true
+                break
             end
         end
     end
+    if #U.attrKeyVerdict > 256 then U.attrKeyVerdict = {} end
+    U.attrKeyVerdict[key] = verdict
+    return verdict
+end
+
+local function attrsFlagged(holder)
+    if not holder then return false end
+    local okAttr, attrs = pcall(U.getAttrs, holder)
+    if not okAttr or type(attrs) ~= "table" then return false end
+    for k, v in pairs(attrs) do
+        -- Number 0 is truthy in Lua; a zeroed cooldown/timer attribute must
+        -- not look like an active attack.
+        if v ~= nil and v ~= false and v ~= 0 and v ~= "" then
+            if U.attrKeyIsAttack(k) then return true end
+        end
+    end
+    return false
+end
+
+local function checkFlags(char, hum, pl, root)
+    if attrsFlagged(char) then return true end
+    if attrsFlagged(hum) then return true end
+    if attrsFlagged(pl) then return true end
+    if attrsFlagged(root) then return true end
+    local okTool, tool = pcall(U.findToolOfClass, char, "Tool")
+    if okTool and tool and attrsFlagged(tool) then return true end
     return false
 end
 
@@ -1217,11 +1431,15 @@ local lastScan = 0
 -- gets the same early warning as a punch.
 function H.limbPoseSpeed(parts, prev, cf, dt, measure)
     local count = #parts
-    local speed = 0
     if count == 0 then return 0 end
+    -- Cache the method once: cf:PointToObjectSpace(...) re-indexed the CFrame
+    -- proxy for every limb on every scan.
+    local pointTo = cf and cf.PointToObjectSpace
+    if not pointTo then return 0 end
+    local speed = 0
     if measure then
         for a = 1, count do
-            local localPos = cf:PointToObjectSpace(parts[a].Position)
+            local localPos = pointTo(cf, parts[a].Position)
             local old = prev[a]
             prev[a] = localPos
             if old then
@@ -1232,7 +1450,7 @@ function H.limbPoseSpeed(parts, prev, cf, dt, measure)
         end
     else
         for a = 1, count do
-            prev[a] = cf:PointToObjectSpace(parts[a].Position)
+            prev[a] = pointTo(cf, parts[a].Position)
         end
     end
     return speed
@@ -1258,17 +1476,23 @@ function H.noteAttack(char, now, untilT)
     end
 end
 
+local function getPlayersList()
+    return Players:GetPlayers()
+end
+
+U.EMPTY_CUES = {}
+
 local function scanThreats(myRoot)
     local best = nil
-    local cues = {}
+    local cues = nil
     local nearChar, nearName, nearDist, nearRoot, nearDanger = nil, nil, nil, nil, 0
 
-    pruneCache()
-
-    local okPlayers, list = pcall(function() return Players:GetPlayers() end)
-    if not okPlayers or type(list) ~= "table" then return nil, cues end
-
     local now = tick()
+    pruneCache(now)
+
+    local okPlayers, list = pcall(getPlayersList)
+    if not okPlayers or type(list) ~= "table" then return nil, U.EMPTY_CUES end
+
     local myPos = myRoot.Position
     local earlyOn = (CONFIG.earlyMode or 0) > 0 and S.running
     for i = 1, #list do
@@ -1276,7 +1500,7 @@ local function scanThreats(myRoot)
         if pl ~= LP then
             local char = pl.Character
             if char and char ~= myRoot.Parent then
-                local info = charInfo(char)
+                local info = charInfo(char, now)
                 if info then
                     local epos = info.root.Position
                     if epos then
@@ -1297,7 +1521,9 @@ local function scanThreats(myRoot)
 
                             local untilT = S.suppressed[char]
                             if not (untilT and now < untilT) then
-                                local facing = facingPoint(info.root, myPos)
+                                -- Off mode never reads facing; skip the CFrame
+                                -- read when the early layer is disabled.
+                                local facing = earlyOn and facingPoint(info.root, myPos) or false
 
                                 local rootVel = partVelocity(info.root)
                                 local speed = 0
@@ -1463,30 +1689,33 @@ local function scanThreats(myRoot)
                                     impactAt = now
                                 end
 
-                                local threat = {
-                                    name = pl.Name,
-                                    player = pl,
-                                    char = char,
-                                    root = info.root,
-                                    pos = epos,
-                                    dist = dist,
-                                    armSpeed = limbSpeed,
-                                    legSpeed = legSpeed,
-                                    limbSpeed = limbSpeed,
-                                    speed = speed,
-                                    closing = closing,
-                                    flagged = flagged,
-                                    windup = windup,
-                                    earlyArm = earlyLimb,
-                                    animGuess = animGuess,
-                                    always = always,
-                                    danger = danger,
-                                    impactAt = impactAt,
-                                }
-
                                 if nearChar == char then nearDanger = danger end
 
+                                -- Only build a threat table when there is an
+                                -- actual cue. Most scans see calm players and
+                                -- used to allocate one table per player anyway.
                                 if danger > 0 then
+                                    if not cues then cues = {} end
+                                    local threat = {
+                                        name = pl.Name,
+                                        player = pl,
+                                        char = char,
+                                        root = info.root,
+                                        pos = epos,
+                                        dist = dist,
+                                        armSpeed = limbSpeed,
+                                        legSpeed = legSpeed,
+                                        limbSpeed = limbSpeed,
+                                        speed = speed,
+                                        closing = closing,
+                                        flagged = flagged,
+                                        windup = windup,
+                                        earlyArm = earlyLimb,
+                                        animGuess = animGuess,
+                                        always = always,
+                                        danger = danger,
+                                        impactAt = impactAt,
+                                    }
                                     cues[#cues + 1] = threat
                                     if not best or danger > best.danger
                                         or (danger == best.danger and dist < best.dist) then
@@ -1501,6 +1730,10 @@ local function scanThreats(myRoot)
         end
     end
 
+    -- Nobody within range+4: the Matcha scan may idle at a slower cadence.
+    -- Entering players are still picked up by the next scan, and animation
+    -- events arrive through AnimationPlayed without waiting for a scan.
+    S.scanIdle = nearChar == nil
     if nearChar then
         local near = S.nearest
         if not near then near = {} end
@@ -1514,7 +1747,7 @@ local function scanThreats(myRoot)
     else
         S.nearest = nil
     end
-    return best, cues
+    return best, cues or U.EMPTY_CUES
 end
 
 -- ---------------------------------------------------------------------------
@@ -1582,7 +1815,7 @@ local function releaseCodeNow(code)
         end
     end
     if found then
-        pcall(function() keyrelease(code) end)
+        pcall(keyrelease, code)
     end
 end
 
@@ -1591,10 +1824,10 @@ end
 local function dodgeNow(reason, threat, force, ignoreWeave, way, allowUnarmed)
     if S.cleaned then return false end
     if not S.running and not force then return false end
+    local now = tick()
     -- Last line of defence: no weapon out means Q/E/F are parkour keys.
     -- Only a grab escape (the player is already held) may press them unarmed.
-    if not allowUnarmed and not armedForDodge() then return false end
-    local now = tick()
+    if not allowUnarmed and not armedForDodge(now) then return false end
     if not force and now < S.cooldownUntil then return false end
     if not ignoreWeave and now < S.weaveUntil then return false end
 
@@ -1608,7 +1841,7 @@ local function dodgeNow(reason, threat, force, ignoreWeave, way, allowUnarmed)
     -- A forced cue can land while the previous defensive tap is still
     -- held. End that tap first so the game sees a fresh key-down.
     releaseCodeNow(code)
-    local okPress = pcall(function() return keypress(code) end)
+    local okPress = pcall(keypress, code)
     if not okPress then
         S.cooldownUntil = now + 0.25
         if not S.pressFailLogged then
@@ -1752,10 +1985,13 @@ end
 
 local function processPending(now)
     if not S.running then
-        S.pending = {}
-        S.pendingByChar = {}
+        if #S.pending > 0 then
+            S.pending = {}
+            S.pendingByChar = {}
+        end
         return
     end
+    if #S.pending > 0 then
     for i = #S.pending, 1, -1 do
         local entry = S.pending[i]
         local drop = false
@@ -1786,14 +2022,19 @@ local function processPending(now)
                         -- the Tool away while the attack was winding up. Grab
                         -- escapes still fire because a grab does not care
                         -- whether Fists are out.
-                        local armed = entry.reason == "grab" or armedForDodge()
+                        local armed = entry.reason == "grab" or armedForDodge(now)
                         if armed and dist <= CONFIG.range + 4 and okFacing then
-                            dodgeNow(entry.reason, {
-                                name = threat and threat.name or char.Name,
-                                char = char,
-                                root = root,
-                                dist = dist,
-                            }, entry.force, entry.ignoreWeave, entry.way,
+                            local outThreat = entry.outThreat
+                            if not outThreat then
+                                outThreat = {}
+                                entry.outThreat = outThreat
+                            end
+                            outThreat.name = threat and threat.name or char.Name
+                            outThreat.char = char
+                            outThreat.root = root
+                            outThreat.dist = dist
+                            dodgeNow(entry.reason, outThreat, entry.force,
+                                entry.ignoreWeave, entry.way,
                                 entry.reason == "grab")
                         end
                     end
@@ -1806,6 +2047,7 @@ local function processPending(now)
             table.remove(S.pending, i)
             refreshPendingChar(entry.char)
         end
+    end
     end
 
     if now - (S.lastPacketCleanup or 0) > 2 then
@@ -1827,7 +2069,7 @@ local function releasePending(now)
     for i = #list, 1, -1 do
         local item = list[i]
         if now >= item.at then
-            pcall(function() keyrelease(item.code) end)
+            pcall(keyrelease, item.code)
             table.remove(list, i)
         end
     end
@@ -1875,7 +2117,12 @@ local function threatReason(threat)
 end
 
 local function combatTick(now)
-    if now - lastScan < SCAN_INTERVAL then return end
+    -- Matcha: with nobody inside range+4 the scan drops to ~12 Hz. The next
+    -- scan when someone walks in still takes <=80 ms, and wind-ups are also
+    -- caught instantly by the AnimationPlayed signal.
+    local interval = SCAN_INTERVAL
+    if IS_MATCHA and S.scanIdle then interval = 0.08 end
+    if now - lastScan < interval then return end
     lastScan = now
 
     local char = myChar()
@@ -1897,7 +2144,7 @@ local function combatTick(now)
     if not S.running then return end
     -- Q/E/F are parkour inputs while no Tool is equipped; pressing them from
     -- auto-dodge was what looked like random jumps/flips near other players.
-    if not armedForDodge() then
+    if not armedForDodge(now) then
         S.status = "watching (no tool)"
         return
     end
@@ -1946,7 +2193,7 @@ local function healthTick(now)
     local char = myChar()
     local hum = getHumanoid(char)
     if not hum then return end
-    local ok, hp = pcall(function() return hum.Health end)
+    local ok, hp = pcall(U.humGetHealth, hum)
     if not ok or hp == nil then return end
 
     -- Dying is not a hit to dodge away from; reset so a respawn does not look
@@ -1971,10 +2218,11 @@ local function healthTick(now)
         if CONFIG.noFall and now <= (S.fallRecentUntil or 0) and not inCombat then
             -- Just landed from a high fall and nobody is fighting us: put the
             -- health back before the game's fall damage can stick.
-            pcall(function() hum.Health = prevHp end)
+            pcall(U.humSetHealth, hum, prevHp)
             S.myHealth = prevHp
             S.status = "no fall damage"
-        elseif CONFIG.reactOnHit and S.running and inCombat and armedForDodge() then
+        elseif CONFIG.reactOnHit and S.running and inCombat
+            and armedForDodge(now) then
             dodgeNow("hit", { name = near.name }, true)
         end
     end
@@ -2009,7 +2257,7 @@ local function maxStaminaFor(value)
     for i = 1, #NAMES.staminaMax do
         local other = parent:FindFirstChild(NAMES.staminaMax[i])
         if other and (other:IsA("NumberValue") or other:IsA("IntValue")) then
-            local ok, num = pcall(function() return other.Value end)
+            local ok, num = pcall(U.valueGet, other)
             if ok and type(num) == "number" and num > 0 then
                 return num
             end
@@ -2019,7 +2267,7 @@ local function maxStaminaFor(value)
 end
 
 local function freezeStaminaValue(value)
-    local ok, current = pcall(function() return value.Value end)
+    local ok, current = pcall(U.valueGet, value)
     if not ok or type(current) ~= "number" then return end
     local max = maxStaminaFor(value)
     local observed = S.staminaMax[value]
@@ -2030,7 +2278,7 @@ local function freezeStaminaValue(value)
     end
     S.staminaMax[value] = observed
     if observed and current < observed then
-        pcall(function() value.Value = observed end)
+        pcall(U.valueSet, value, observed)
     end
 end
 
@@ -2052,7 +2300,7 @@ local function freezeStaminaAttribute(holder, key, current)
     end
     S.staminaMax[id] = observed
     if observed and current < observed then
-        pcall(function() holder:SetAttribute(key, observed) end)
+        pcall(U.holderSetAttribute, holder, key, observed)
     end
 end
 
@@ -2066,7 +2314,7 @@ local function staminaTick(now)
     for i = 1, #attrHolders do
         local holder = attrHolders[i]
         if holder then
-            local okAttrs, attrs = pcall(function() return holder:GetAttributes() end)
+            local okAttrs, attrs = pcall(U.getAttrs, holder)
             if okAttrs and type(attrs) == "table" then
                 for key, value in pairs(attrs) do
                     if type(value) == "number" and isStaminaName(key) then
@@ -2087,7 +2335,7 @@ local function staminaTick(now)
     for i = 1, #descHolders do
         local holder = descHolders[i]
         if holder then
-            local okDesc, desc = pcall(function() return holder:GetDescendants() end)
+            local okDesc, desc = pcall(U.objGetDescendants, holder)
             if okDesc and type(desc) == "table" then
                 for d = 1, #desc do
                     local obj = desc[d]
@@ -2103,19 +2351,19 @@ end
 local function ensureSprint()
     if S.sprintHeld then
         if not S.focusedNow or S.typingNow then
-            pcall(function() keyrelease(VK.shift) end)
+            pcall(keyrelease, VK.shift)
             S.sprintHeld = false
         end
         return
     end
     if not S.focusedNow or S.typingNow then return end
-    local ok = pcall(function() keypress(VK.shift) end)
+    local ok = pcall(keypress, VK.shift)
     if ok then S.sprintHeld = true end
 end
 
 releaseSprint = function()
     if not S.sprintHeld then return end
-    pcall(function() keyrelease(VK.shift) end)
+    pcall(keyrelease, VK.shift)
     S.sprintHeld = false
 end
 
@@ -2126,7 +2374,7 @@ local function applyWalkSpeed()
         S.baseWalkSpeed = hum.WalkSpeed
     end
     if hum.WalkSpeed ~= CONFIG.walkSpeed then
-        pcall(function() hum.WalkSpeed = CONFIG.walkSpeed end)
+        pcall(U.humSetWalkSpeed, hum, CONFIG.walkSpeed)
     end
 end
 
@@ -2134,7 +2382,7 @@ restoreWalkSpeed = function()
     if S.baseWalkSpeed == nil then return end
     local hum = getHumanoid(myChar())
     if hum then
-        pcall(function() hum.WalkSpeed = S.baseWalkSpeed end)
+        pcall(U.humSetWalkSpeed, hum, S.baseWalkSpeed)
     end
     S.baseWalkSpeed = nil
 end
@@ -2146,9 +2394,9 @@ local function applyJumpPower()
         S.baseJumpPower = hum.JumpPower
         S.baseUseJumpPower = hum.UseJumpPower
     end
-    pcall(function() hum.UseJumpPower = true end)
+    pcall(U.humSetUseJumpPower, hum, true)
     if hum.JumpPower ~= CONFIG.jumpPower then
-        pcall(function() hum.JumpPower = CONFIG.jumpPower end)
+        pcall(U.humSetJumpPower, hum, CONFIG.jumpPower)
     end
 end
 
@@ -2156,9 +2404,9 @@ restoreJumpPower = function()
     if S.baseJumpPower == nil then return end
     local hum = getHumanoid(myChar())
     if hum then
-        pcall(function() hum.JumpPower = S.baseJumpPower end)
+        pcall(U.humSetJumpPower, hum, S.baseJumpPower)
         if S.baseUseJumpPower ~= nil then
-            pcall(function() hum.UseJumpPower = S.baseUseJumpPower end)
+            pcall(U.humSetUseJumpPower, hum, S.baseUseJumpPower)
         end
     end
     S.baseJumpPower = nil
@@ -2173,7 +2421,7 @@ local function applyNoClip(now)
 
     local char = myChar()
     if not char then return end
-    local ok, desc = pcall(function() return char:GetDescendants() end)
+    local ok, desc = pcall(U.objGetDescendants, char)
     if not ok or type(desc) ~= "table" then return end
     for i = 1, #desc do
         local obj = desc[i]
@@ -2182,7 +2430,7 @@ local function applyNoClip(now)
                 S.noclipSaved[obj] = obj.CanCollide
             end
             if obj.CanCollide then
-                pcall(function() obj.CanCollide = false end)
+                pcall(U.partSetCanCollide, obj, false)
             end
         end
     end
@@ -2192,7 +2440,7 @@ restoreNoClip = function()
     if next(S.noclipSaved) == nil then return end
     for part, value in pairs(S.noclipSaved) do
         if part and part.Parent then
-            pcall(function() part.CanCollide = value end)
+            pcall(U.partSetCanCollide, part, value)
         end
     end
     S.noclipSaved = {}
@@ -2213,16 +2461,15 @@ local function infiniteJumpTick(now)
         if hum and root then
             local power = hum.JumpPower or 50
             if power < 50 then power = 50 end
-            local okState, state = pcall(function() return hum:GetState() end)
+            local okState, state = pcall(U.humGetState, hum)
             local grounded = okState and state ~= Enum.HumanoidStateType.Freefall
                 and state ~= Enum.HumanoidStateType.Jumping
             if grounded then
-                pcall(function() hum.Jump = true end)
+                pcall(U.humSetJump, hum)
             else
                 local vel = root.AssemblyLinearVelocity
-                pcall(function()
-                    root.AssemblyLinearVelocity = Vector3.new(vel.X, math.max(vel.Y, power), vel.Z)
-                end)
+                pcall(U.partSetVelocity, root,
+                    Vector3.new(vel.X, math.max(vel.Y, power), vel.Z))
             end
         end
     end
@@ -2238,20 +2485,18 @@ local function getWallHit(char, root)
 
     -- Matcha has no RaycastParams constructor. Workspace:Raycast accepts nil
     -- params, so filter our own character out of the result instead.
-    local ok, result = pcall(function()
-        return workspace:Raycast(root.Position, dir * 4.5)
-    end)
+    local ok, result = pcall(U.wsRaycast, workspace, root.Position, dir * 4.5)
     if not ok or not result or not result.Instance then return nil end
 
     local hit = result.Instance
-    local okSelf, mine = pcall(function() return hit:IsDescendantOf(char) end)
+    local okSelf, mine = pcall(U.objIsDescendantOf, hit, char)
     if okSelf and mine then return nil end
-    local okPart, isPart = pcall(function() return hit:IsA("BasePart") end)
+    local okPart, isPart = pcall(U.objIsA, hit, "BasePart")
     if not okPart or not isPart then return nil end
 
-    local okModel, model = pcall(function() return hit:FindFirstAncestorOfClass("Model") end)
+    local okModel, model = pcall(U.objFindAncestorOfClass, hit, "Model")
     if okModel and model then
-        local okPlayer, pl = pcall(function() return Players:GetPlayerFromCharacter(model) end)
+        local okPlayer, pl = pcall(U.playerFromChar, model)
         if okPlayer and pl then return nil end
     end
     return result, dir
@@ -2267,9 +2512,8 @@ local function climbTick()
     if not hit then return end
 
     local vel = root.AssemblyLinearVelocity
-    pcall(function()
-        root.AssemblyLinearVelocity = Vector3.new(dir.X * 6, math.max(vel.Y, 26), dir.Z * 6)
-    end)
+    pcall(U.partSetVelocity, root,
+        Vector3.new(dir.X * 6, math.max(vel.Y, 26), dir.Z * 6))
 end
 
 local function ensureFly()
@@ -2284,7 +2528,7 @@ local function ensureFly()
 
     stopFly()
     S.flyChar = char
-    pcall(function() hum.PlatformStand = true end)
+    pcall(U.humSetPlatformStand, hum, true)
     -- Matcha cannot Instance.new, so there is no BodyVelocity/BodyGyro here.
     -- updateFlyVelocity writes AssemblyLinearVelocity directly each frame.
     S.flyActive = true
@@ -2295,8 +2539,8 @@ stopFly = function()
     if S.flyActive then
         local hum = getHumanoid(myChar())
         if hum then
-            pcall(function() hum.PlatformStand = false end)
-            pcall(function() hum:ChangeState(Enum.HumanoidStateType.GettingUp) end)
+            pcall(U.humSetPlatformStand, hum, false)
+            pcall(U.humSetState, hum, Enum.HumanoidStateType.GettingUp)
         end
     end
     S.flyActive = false
@@ -2314,7 +2558,7 @@ local function updateFlyVelocity()
     if not cam then return end
 
     if S.typingNow then
-        pcall(function() root.AssemblyLinearVelocity = Vector3.new(0, 0, 0) end)
+        pcall(U.partSetVelocity, root, Vector3.new(0, 0, 0))
         return
     end
 
@@ -2328,9 +2572,7 @@ local function updateFlyVelocity()
     if move.Magnitude > 0 then
         move = move.Unit * CONFIG.flySpeed
     end
-    pcall(function()
-        root.AssemblyLinearVelocity = move
-    end)
+    pcall(U.partSetVelocity, root, move)
 end
 
 local function antiRagdollTick(now)
@@ -2346,17 +2588,17 @@ local function antiRagdollTick(now)
     if S.ragdollHum ~= hum or now - (S.ragdollApplyAt or 0) > 3 then
         S.ragdollHum = hum
         S.ragdollApplyAt = now
-        pcall(function() hum:SetStateEnabled(Enum.HumanoidStateType.Physics, false) end)
-        pcall(function() hum:SetStateEnabled(Enum.HumanoidStateType.PlatformStanding, false) end)
+        pcall(U.humSetStateEnabled, hum, Enum.HumanoidStateType.Physics, false)
+        pcall(U.humSetStateEnabled, hum, Enum.HumanoidStateType.PlatformStanding, false)
     end
     if hum.PlatformStand then
-        pcall(function() hum.PlatformStand = false end)
+        pcall(U.humSetPlatformStand, hum, false)
     end
-    local ok, state = pcall(function() return hum:GetState() end)
+    local ok, state = pcall(U.humGetState, hum)
     if ok and (state == Enum.HumanoidStateType.Physics
         or state == Enum.HumanoidStateType.PlatformStanding
         or state == Enum.HumanoidStateType.FallingDown) then
-        pcall(function() hum:ChangeState(Enum.HumanoidStateType.GettingUp) end)
+        pcall(U.humSetState, hum, Enum.HumanoidStateType.GettingUp)
     end
 end
 
@@ -2373,7 +2615,7 @@ local function antiGrabBreakTick(now)
 
     local grabbed = hum.PlatformStand == true
     local hard = grabbed
-    local okState, state = pcall(function() return hum:GetState() end)
+    local okState, state = pcall(U.humGetState, hum)
     if okState and (state == Enum.HumanoidStateType.Physics
         or state == Enum.HumanoidStateType.PlatformStanding) then
         grabbed = true
@@ -2387,11 +2629,11 @@ local function antiGrabBreakTick(now)
     -- The descendant heuristic is only trusted with a weapon out: a seat, a
     -- held tool or the game's own scripting can leave a weld behind, and a
     -- false "grabbed" used to press Q/E/F (parkour keys) while unarmed.
-    local armed = armedForDodge()
+    local armed = armedForDodge(now)
     if (grabbed or now - (S.lastGrabDesc or 0) >= (IS_MATCHA and 1.5 or 0.5))
         and (hard or armed) then
         S.lastGrabDesc = now
-        local okDesc, desc = pcall(function() return char:GetDescendants() end)
+        local okDesc, desc = pcall(U.objGetDescendants, char)
         if okDesc and type(desc) == "table" then
             for i = 1, #desc do
                 local obj = desc[i]
@@ -2399,7 +2641,7 @@ local function antiGrabBreakTick(now)
                     local p0, p1 = obj.Part0, obj.Part1
                     if p0 and p1 and (not p0:IsDescendantOf(char) or not p1:IsDescendantOf(char)) then
                         grabbed = true
-                        pcall(function() obj:Destroy() end)
+                        pcall(U.objDestroy, obj)
                     end
                 elseif obj:IsA("AlignPosition") or obj:IsA("AlignOrientation")
                     or obj:IsA("BodyPosition") or obj:IsA("BodyVelocity")
@@ -2409,7 +2651,7 @@ local function antiGrabBreakTick(now)
                     for w = 1, #NAMES.grab do
                         if string.find(low, NAMES.grab[w], 1, true) then
                             grabbed = true
-                            pcall(function() obj:Destroy() end)
+                            pcall(U.objDestroy, obj)
                             break
                         end
                     end
@@ -2419,15 +2661,15 @@ local function antiGrabBreakTick(now)
     end
 
     if not grabbed then return end
-    pcall(function() hum.PlatformStand = false end)
-    pcall(function() hum:ChangeState(Enum.HumanoidStateType.GettingUp) end)
-    pcall(function() root.Anchored = false end)
-    pcall(function() root.AssemblyLinearVelocity = Vector3.new(0, 0, 0) end)
+    pcall(U.humSetPlatformStand, hum, false)
+    pcall(U.humSetState, hum, Enum.HumanoidStateType.GettingUp)
+    pcall(U.rootSetAnchored, root, false)
+    pcall(U.partSetVelocity, root, Vector3.new(0, 0, 0))
 
     if (hard or armed) and now - S.lastGrabEscape >= 0.5 and not S.typingNow then
         S.lastGrabEscape = now
         local code = pickDodge(nil)
-        pcall(function() keypress(code) end)
+        pcall(keypress, code)
         S.pendingReleases[#S.pendingReleases + 1] = { code = code, at = now + 0.12 }
     end
     S.status = "anti-grab escape"
@@ -2447,7 +2689,7 @@ function H.disableNoFall()
     S.fallPeakVy = 0
     S.fallRecentUntil = 0
     if hum then
-        pcall(function() hum:SetStateEnabled(Enum.HumanoidStateType.FallingDown, true) end)
+        pcall(U.humSetStateEnabled, hum, Enum.HumanoidStateType.FallingDown, true)
     end
 end
 
@@ -2466,14 +2708,14 @@ function H.noFallTick(now)
     if S.fallHum ~= hum or now - (S.fallApplyAt or 0) > 3 then
         S.fallHum = hum
         S.fallApplyAt = now
-        pcall(function() hum:SetStateEnabled(Enum.HumanoidStateType.FallingDown, false) end)
+        pcall(U.humSetStateEnabled, hum, Enum.HumanoidStateType.FallingDown, false)
     end
 
-    local okState, state = pcall(function() return hum:GetState() end)
+    local okState, state = pcall(U.humGetState, hum)
     local airborne = okState and (state == Enum.HumanoidStateType.Freefall
         or state == Enum.HumanoidStateType.Jumping)
     local vel = nil
-    local okVel, v = pcall(function() return root.AssemblyLinearVelocity end)
+    local okVel, v = pcall(U.rootGetVelocity, root)
     if okVel and v then vel = v end
     local vy = vel and vel.Y or 0
 
@@ -2485,9 +2727,8 @@ function H.noFallTick(now)
         -- Terminal-velocity cap: a landing can never be fast enough to cross
         -- the game's fall-damage threshold.
         if vy < -H.FALL_SPEED_CAP and vel then
-            pcall(function()
-                root.AssemblyLinearVelocity = Vector3.new(vel.X, -H.FALL_SPEED_CAP, vel.Z)
-            end)
+            pcall(U.partSetVelocity, root,
+                Vector3.new(vel.X, -H.FALL_SPEED_CAP, vel.Z))
         end
     else
         if (S.fallPeakVy or 0) < -28 then
@@ -2521,7 +2762,7 @@ function H.aimTick(now)
     local ctor = CFrame and CFrame.new
     if type(ctor) ~= "function" then return end
     local char = myChar()
-    if not char or not armedForDodge() then
+    if not char or not armedForDodge(now) then
         S.aimTarget = nil
         return
     end
@@ -2533,7 +2774,7 @@ function H.aimTick(now)
     local look = camCf.LookVector
     if not camPos or not look then return end
 
-    local okPlayers, list = pcall(function() return Players:GetPlayers() end)
+    local okPlayers, list = pcall(getPlayersList)
     if not okPlayers or type(list) ~= "table" then return end
 
     local maxDist = CONFIG.aimRange
@@ -2552,20 +2793,16 @@ function H.aimTick(now)
                         local thum = getHumanoid(target)
                         local alive = true
                         if thum then
-                            local okHp, hp = pcall(function() return thum.Health end)
+                            local okHp, hp = pcall(U.humGetHealth, thum)
                             if okHp and type(hp) == "number" and hp <= 0 then alive = false end
                         end
                         if alive then
                             for p = 1, #H.AIM_PART_NAMES do
-                                local okPart, part = pcall(function()
-                                    return target:FindFirstChild(H.AIM_PART_NAMES[p])
-                                end)
+                                local okPart, part = pcall(U.findChildObj, target, H.AIM_PART_NAMES[p])
                                 if okPart and part then
-                                    local okBase, isPart = pcall(function()
-                                        return part:IsA("BasePart")
-                                    end)
+                                    local okBase, isPart = pcall(U.objIsA, part, "BasePart")
                                     if okBase and isPart then
-                                        local okPos, pos = pcall(function() return part.Position end)
+                                        local okPos, pos = pcall(U.partGetPosition, part)
                                         if okPos and pos then
                                             local dx, dy, dz = pos.X - camPos.X,
                                                 pos.Y - camPos.Y, pos.Z - camPos.Z
@@ -2597,9 +2834,7 @@ function H.aimTick(now)
         S.aimTarget = nil
         return
     end
-    local okSet = pcall(function()
-        cam.CFrame = ctor(camPos, bestPos)
-    end)
+    local okSet = pcall(U.setCamLook, cam, ctor, camPos, bestPos)
     if okSet then
         local t = S.aimTarget
         if not t then
@@ -3334,8 +3569,30 @@ local function drawThreat()
     end
 end
 
+local function drawSplash(now)
+    local d = Overlay.splash
+    if not d then return end
+    local untilT = Overlay.splashUntil or 0
+    if now >= untilT then
+        if d.Visible then d.Visible = false end
+        return
+    end
+    local remain = untilT - now
+    local alpha = 1
+    if remain < 0.8 then alpha = remain / 0.8 end
+    if not d.Visible then
+        local vp = workspace.CurrentCamera and workspace.CurrentCamera.ViewportSize
+        local cx = vp and vp.X and (vp.X * 0.5) or 400
+        local cy = vp and vp.Y and (vp.Y * 0.22) or 150
+        d.Position = Vector2.new(cx, cy)
+        d.Visible = true
+    end
+    d.Transparency = 1 - alpha
+end
+
 local function drawAll()
     if not Overlay.ready then return end
+    drawSplash(tick())
     if CONFIG.showHud then drawHUD() else hideHud() end
     if CONFIG.showThreat then drawThreat() else hideThreat() end
 end
@@ -3451,21 +3708,27 @@ local function currentConfig()
     }
 end
 
+function U.jsonEncodeConfig(service, cfg)
+    return service:JSONEncode(cfg)
+end
+
+function U.writeConfigFile(path, json)
+    writefile(path, json)
+end
+
 local function saveConfig()
     if not writefile then return end
     -- Don't write before the tab has applied the loaded/migrated values,
     -- otherwise stale widget values get saved with the new version tag.
     if not S.widgetsSynced then return end
-    local ok, json = pcall(function()
-        return HttpService:JSONEncode(currentConfig())
-    end)
+    local ok, json = pcall(U.jsonEncodeConfig, HttpService, currentConfig())
     if not ok or type(json) ~= "string" then return end
     if json == S.lastConfigJson then return end
     S.lastConfigJson = json
     -- Disk writes from RenderStepped can hitch a frame; hand the tiny file
     -- write to a task thread instead.
     task.spawn(function()
-        pcall(function() writefile(CONFIG_PATH, json) end)
+        pcall(U.writeConfigFile, CONFIG_PATH, json)
     end)
 end
 
@@ -3793,9 +4056,16 @@ end
 
 if Drawing then
     local ok, err = pcall(initDrawing)
-    if not ok then
-        log("overlay disabled: " .. tostring(err))
+    if not ok or not Overlay.ready then
+        if not ok then
+            log("overlay disabled: " .. tostring(err))
+        end
+        if type(notify) == "function" then
+            pcall(notify, "ty for using my script")
+        end
     end
+elseif type(notify) == "function" then
+    pcall(notify, "ty for using my script")
 end
 
 S.connections[#S.connections + 1] = RunService.RenderStepped:Connect(function(dt)
@@ -3883,6 +4153,8 @@ S.cleanup = function()
         pcall(function() d:Remove() end)
     end
     Overlay.drawings = {}
+    Overlay.splash = nil
+    Overlay.splashUntil = 0
     Overlay.ready = false
 
     if _G.__FITD == S then
