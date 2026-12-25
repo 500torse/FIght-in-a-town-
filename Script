@@ -1,6 +1,27 @@
 -- fight in a town - auto dodge + threat ESP
 -- Matcha LuaVM. All settings live in the "fight in a town" tab.
 -- Based on the UnicornHub FITD auto-dodge script.
+-- v1.14 - Matcha crash + load hardening:
+--        - Matcha detection also recognises the Matcha-only globals (getgc
+--          with applygc, or getgc with the UI tab API), so a missing or odd
+--          identifyexecutor can never fall through to require(Instance),
+--          which takes the Matcha VM down.
+--        - getgc is only used on Matcha, reads fields without allocating a
+--          closure per field, and caps one scan at 1000 entries.
+--        - Threat ESP works on Matcha again: WorldToScreen returns a Vector2
+--          there, not a table, so the old type check threw every position
+--          away and the box never drew.
+--        - Chat detection no longer treats a non-instance truthy value from
+--          GetFocusedTextBox as a focused TextBox (it blocked every dodge).
+--        - Frame loops, UI tab and widget helpers are guarded: a missing
+--          RenderStepped/Heartbeat or UI function logs instead of aborting
+--          the script mid-load.
+--        - Humanoid state calls only receive real Enum values, and the
+--          PlatformStand/Sit reads are pcall'd.
+--        - Tab buttons and color pickers reuse named callbacks instead of
+--          allocating closures every time Matcha re-renders the tab.
+--        - Fixed-key widget accepts both the Matcha combo index and key
+--          names.
 -- v1.13 - reliable dodge + fall damage hardening:
 --        - old Instant configs (v1-v8) are migrated to Every Hit, and the
 --          Instant option now uses the same hit-window timing as Timed. The
@@ -85,7 +106,25 @@ pcall(function()
 end)
 local IS_MATCHA = type(executorName) == "string"
     and string.find(string.lower(executorName), "matcha", 1, true) ~= nil
-local CAN_REQUIRE_INSTANCES = not IS_MATCHA
+-- Fallback when identifyexecutor is missing, blocked or returns something
+-- odd: Matcha's getgc paired with applygc, or with its UI tab API, is unique
+-- to the Matcha LuaVM. Never let a Matcha build reach require(Instance).
+if not IS_MATCHA and type(getgc) == "function"
+    and (type(applygc) == "function" or UI ~= nil) then
+    IS_MATCHA = true
+end
+local CAN_REQUIRE_INSTANCES = (not IS_MATCHA) and type(require) == "function"
+
+-- tick() is the clock everywhere below; os.clock is the fallback if a build
+-- does not expose it, and a frozen clock keeps timers from erroring if both
+-- are missing.
+if type(tick) ~= "function" then
+    if type(os) == "table" and type(os.clock) == "function" then
+        tick = os.clock
+    else
+        tick = function() return 0 end
+    end
+end
 
 -- Matcha's LuaVM pays an external bridge call for every engine read/write
 -- (position, CFrame, attributes, UI, keys, Drawing). Dense loops there make
@@ -352,7 +391,7 @@ local CONFIG = {
 }
 
 local S = {
-    version = "1.13",
+    version = "1.14",
     config = nil,
     autoOn = DEFAULTS.on,
     running = false,
@@ -479,8 +518,32 @@ if legacyLoaded then
     log("old FITD script was already loaded - rejoin to stop its loops")
 end
 
+-- Shared pcall targets and small caches live on one table so the main chunk
+-- stays under Luau's 200-local register limit. Wrapping pcall targets in
+-- `function() ... end` literals on every call allocated a fresh closure per
+-- limb/track/attribute read - tens of thousands of closures a minute on
+-- Matcha, which showed up as GC stutter.
+local U = {}
+
+function U.fieldGet(obj, key)
+    return obj[key]
+end
+
+function U.enumItem(enumName, itemName)
+    if Enum == nil then return nil end
+    local group = Enum[enumName]
+    if group == nil then return nil end
+    return group[itemName]
+end
+
 local function getValue(id, fallback)
-    local ok, value = pcall(UI.GetValue, id)
+    -- Read the function through pcall too: a build without UI (or without
+    -- UI.GetValue) must fall back to the default instead of erroring.
+    local okFn, fn = pcall(U.fieldGet, UI, "GetValue")
+    if not okFn or type(fn) ~= "function" then
+        return fallback
+    end
+    local ok, value = pcall(fn, id)
     if ok and value ~= nil then
         return value
     end
@@ -488,7 +551,9 @@ local function getValue(id, fallback)
 end
 
 local function setValue(id, value)
-    pcall(UI.SetValue, id, value)
+    local okFn, fn = pcall(U.fieldGet, UI, "SetValue")
+    if not okFn or type(fn) ~= "function" then return end
+    pcall(fn, id, value)
 end
 
 -- Widgets can keep stale or hand-edited values between runs; clamp anything
@@ -500,13 +565,6 @@ local function widgetNumber(id, fallback, min, max)
     if value > max then return max end
     return value
 end
-
--- Shared pcall targets and small caches live on one table so the main chunk
--- stays under Luau's 200-local register limit. Wrapping pcall targets in
--- `function() ... end` literals on every call allocated a fresh closure per
--- limb/track/attribute read - tens of thousands of closures a minute on
--- Matcha, which showed up as GC stutter.
-local U = {}
 
 local function releaseAllKeys()
     pcall(keyrelease, VK.q)
@@ -522,19 +580,53 @@ function U.uisFocusedTextBox()
     return UserInputService:GetFocusedTextBox()
 end
 
-local KEY_FALLBACK = {
-    [VK.space] = Enum.KeyCode.Space,
-    [VK.shift] = Enum.KeyCode.LeftShift,
-    [VK.ctrl] = Enum.KeyCode.LeftControl,
-    [VK.w] = Enum.KeyCode.W,
-    [VK.a] = Enum.KeyCode.A,
-    [VK.s] = Enum.KeyCode.S,
-    [VK.d] = Enum.KeyCode.D,
-    [VK.g] = Enum.KeyCode.G,
-    [VK.q] = Enum.KeyCode.Q,
-    [VK.e] = Enum.KeyCode.E,
-    [VK.f] = Enum.KeyCode.F,
-}
+function U.uiAddTab(callback)
+    UI.AddTab(TAB_NAME, callback)
+end
+
+function U.uiRemoveTab()
+    UI.RemoveTab(TAB_NAME)
+end
+
+-- Frame-loop hookup is guarded: a missing RenderStepped/Heartbeat logs and
+-- the caller can try its fallback instead of aborting the whole script.
+function U.connectSignal(service, signalName, handler)
+    local okSignal, signal = pcall(U.fieldGet, service, signalName)
+    if not okSignal or signal == nil then
+        return false, signalName .. " unavailable"
+    end
+    local okConnect, connectFn = pcall(U.fieldGet, signal, "Connect")
+    if not okConnect or type(connectFn) ~= "function" then
+        return false, signalName .. ":Connect unavailable"
+    end
+    local okConn, connection = pcall(connectFn, signal, handler)
+    if not okConn then return false, connection end
+    if connection then
+        S.connections[#S.connections + 1] = connection
+    end
+    return true
+end
+
+-- Built from Enum.KeyCode under pcall: a build without that enum just has no
+-- fallback key map and iskeypressed still handles all key reads.
+local KEY_FALLBACK = {}
+do
+    local function bindKey(vk, name)
+        local ok, key = pcall(U.enumItem, "KeyCode", name)
+        if ok and key ~= nil then KEY_FALLBACK[vk] = key end
+    end
+    bindKey(VK.space, "Space")
+    bindKey(VK.shift, "LeftShift")
+    bindKey(VK.ctrl, "LeftControl")
+    bindKey(VK.w, "W")
+    bindKey(VK.a, "A")
+    bindKey(VK.s, "S")
+    bindKey(VK.d, "D")
+    bindKey(VK.g, "G")
+    bindKey(VK.q, "Q")
+    bindKey(VK.e, "E")
+    bindKey(VK.f, "F")
+end
 
 local function isKeyDown(code)
     if iskeypressed then
@@ -558,9 +650,20 @@ local function gameFocused()
 end
 
 local function isTyping()
-    if UserInputService and UserInputService.GetFocusedTextBox then
-        local ok, box = pcall(U.uisFocusedTextBox)
-        if ok then return box ~= nil end
+    local ok, box = pcall(U.uisFocusedTextBox)
+    if not ok or box == nil or box == false then return false end
+    local kind = type(box)
+    if kind == "userdata" then
+        -- Real Instance: only a TextBox (or a subclass) counts as chat focus.
+        local okA, isBox = pcall(U.objIsA, box, "TextBox")
+        return okA and isBox == true
+    end
+    if kind == "table" then
+        local okA, isBox = pcall(U.objIsA, box, "TextBox")
+        if okA then return isBox == true end
+        if box.ClassName ~= nil then return box.ClassName == "TextBox" end
+        return type(box.Name) == "string"
+            and string.find(string.lower(box.Name), "textbox", 1, true) ~= nil
     end
     return false
 end
@@ -684,6 +787,40 @@ end
 
 local H = {}
 
+-- Humanoid state values are resolved once under pcall. State calls below only
+-- pass a real Enum item when one exists; a build with a partial Enum just
+-- skips that state write instead of erroring.
+H.stGettingUp = nil
+H.stFreefall = nil
+H.stJumping = nil
+H.stPhysics = nil
+H.stPlatformStanding = nil
+H.stFallingDown = nil
+do
+    local stateNames = {
+        "GettingUp", "Freefall", "Jumping",
+        "Physics", "PlatformStanding", "FallingDown",
+    }
+    for i = 1, #stateNames do
+        local ok, state = pcall(U.enumItem, "HumanoidStateType", stateNames[i])
+        if ok and state ~= nil then
+            H["st" .. stateNames[i]] = state
+        end
+    end
+end
+
+function H.setState(hum, state)
+    if hum and state ~= nil then
+        pcall(U.humSetState, hum, state)
+    end
+end
+
+function H.setStateEnabled(hum, state, enabled)
+    if hum and state ~= nil then
+        pcall(U.humSetStateEnabled, hum, state, enabled)
+    end
+end
+
 local ARM_NAMES = {
     "Right Arm", "Left Arm", "RightHand", "LeftHand",
     "RightUpperArm", "LeftUpperArm", "RightLowerArm", "LeftLowerArm",
@@ -756,6 +893,12 @@ function U.humSetStateEnabled(hum, state, enabled)
 end
 function U.humSetPlatformStand(hum, value)
     hum.PlatformStand = value
+end
+function U.humGetPlatformStand(hum)
+    return hum.PlatformStand
+end
+function U.humGetSit(hum)
+    return hum.Sit
 end
 function U.humSetJump(hum)
     hum.Jump = true
@@ -899,7 +1042,7 @@ end
 -- them the animation timer below is used instead.
 local function gcField(obj, key)
     if obj == nil then return nil end
-    local ok, value = pcall(function() return obj[key] end)
+    local ok, value = pcall(U.fieldGet, obj, key)
     if ok then return value end
     return nil
 end
@@ -931,7 +1074,9 @@ local function gcDiscover()
     if S.gcComplete then return S.gcResult end
     if S.gcResult and now - (S.gcScanAt or 0) < 3 then return S.gcResult end
     if (S.gcScans or 0) >= 6 then return S.gcResult end
-    if type(getgc) ~= "function" then return nil end
+    -- getgc is a Matcha-only path here. Other executors use require, or the
+    -- animation timer when require is unavailable.
+    if not IS_MATCHA or type(getgc) ~= "function" then return nil end
     S.gcScans = (S.gcScans or 0) + 1
     S.gcScanAt = now
 
@@ -977,7 +1122,10 @@ local function gcDiscover()
 
     local ok, entries = pcall(getgc, GC_KEYS)
     if ok and type(entries) == "table" then
-        for i = 1, #entries do
+        -- Bound one scan: a huge heap result must not freeze the Matcha VM.
+        local count = #entries
+        if count > 1000 then count = 1000 end
+        for i = 1, count do
             inspect(entries[i])
         end
     end
@@ -2336,7 +2484,7 @@ local function healthTick(now)
             local inCombat = H.combatNear(char)
             if not inCombat then
                 pcall(U.humSetHealth, hum, prevHp)
-                pcall(U.humSetState, hum, Enum.HumanoidStateType.GettingUp)
+                H.setState(hum, H.stGettingUp)
                 S.myHealth = prevHp
                 S.status = "no fall damage"
                 return
@@ -2598,11 +2746,12 @@ local function infiniteJumpTick(now)
         local hum = getHumanoid(char)
         local root = getRoot(char)
         if hum and root then
-            local power = hum.JumpPower or 50
+            local okPower, jumpPower = pcall(U.fieldGet, hum, "JumpPower")
+            local power = (okPower and type(jumpPower) == "number") and jumpPower or 50
             if power < 50 then power = 50 end
             local okState, state = pcall(U.humGetState, hum)
-            local grounded = okState and state ~= Enum.HumanoidStateType.Freefall
-                and state ~= Enum.HumanoidStateType.Jumping
+            local grounded = okState and state ~= nil
+                and state ~= H.stFreefall and state ~= H.stJumping
             if grounded then
                 pcall(U.humSetJump, hum)
             else
@@ -2679,7 +2828,7 @@ stopFly = function()
         local hum = getHumanoid(myChar())
         if hum then
             pcall(U.humSetPlatformStand, hum, false)
-            pcall(U.humSetState, hum, Enum.HumanoidStateType.GettingUp)
+            H.setState(hum, H.stGettingUp)
         end
     end
     S.flyActive = false
@@ -2727,17 +2876,18 @@ local function antiRagdollTick(now)
     if S.ragdollHum ~= hum or now - (S.ragdollApplyAt or 0) > 3 then
         S.ragdollHum = hum
         S.ragdollApplyAt = now
-        pcall(U.humSetStateEnabled, hum, Enum.HumanoidStateType.Physics, false)
-        pcall(U.humSetStateEnabled, hum, Enum.HumanoidStateType.PlatformStanding, false)
+        H.setStateEnabled(hum, H.stPhysics, false)
+        H.setStateEnabled(hum, H.stPlatformStanding, false)
     end
-    if hum.PlatformStand then
+    local okPs, platformStand = pcall(U.humGetPlatformStand, hum)
+    if okPs and platformStand then
         pcall(U.humSetPlatformStand, hum, false)
     end
     local ok, state = pcall(U.humGetState, hum)
-    if ok and (state == Enum.HumanoidStateType.Physics
-        or state == Enum.HumanoidStateType.PlatformStanding
-        or state == Enum.HumanoidStateType.FallingDown) then
-        pcall(U.humSetState, hum, Enum.HumanoidStateType.GettingUp)
+    if ok and state ~= nil and (state == H.stPhysics
+        or state == H.stPlatformStanding
+        or state == H.stFallingDown) then
+        H.setState(hum, H.stGettingUp)
     end
 end
 
@@ -2750,13 +2900,15 @@ local function antiGrabBreakTick(now)
     local hum = getHumanoid(char)
     local root = getRoot(char)
     if not char or not hum or not root then return end
-    if hum.Sit then return end
+    local okSit, sitting = pcall(U.humGetSit, hum)
+    if okSit and sitting then return end
 
-    local grabbed = hum.PlatformStand == true
+    local okPs, platformStand = pcall(U.humGetPlatformStand, hum)
+    local grabbed = okPs and platformStand == true
     local hard = grabbed
     local okState, state = pcall(U.humGetState, hum)
-    if okState and (state == Enum.HumanoidStateType.Physics
-        or state == Enum.HumanoidStateType.PlatformStanding) then
+    if okState and state ~= nil and (state == H.stPhysics
+        or state == H.stPlatformStanding) then
         grabbed = true
         hard = true
     end
@@ -2801,7 +2953,7 @@ local function antiGrabBreakTick(now)
 
     if not grabbed then return end
     pcall(U.humSetPlatformStand, hum, false)
-    pcall(U.humSetState, hum, Enum.HumanoidStateType.GettingUp)
+    H.setState(hum, H.stGettingUp)
     pcall(U.rootSetAnchored, root, false)
     pcall(U.partSetVelocity, root, Vector3.new(0, 0, 0))
 
@@ -2828,7 +2980,7 @@ H.FALL_BLOCK_WINDOW = 1.0
 -- is re-enabled so the game's normal knockdowns and cleanup still behave.
 function H.setFallBlock(hum, block)
     if S.fallBlockHum and S.fallBlockHum ~= hum then
-        pcall(U.humSetStateEnabled, S.fallBlockHum, Enum.HumanoidStateType.FallingDown, true)
+        H.setStateEnabled(S.fallBlockHum, H.stFallingDown, true)
     end
     if S.fallBlockHum == hum and S.fallBlocked == block then
         return
@@ -2837,7 +2989,7 @@ function H.setFallBlock(hum, block)
     S.fallBlocked = block
     S.fallBlockAt = tick()
     if hum then
-        pcall(U.humSetStateEnabled, hum, Enum.HumanoidStateType.FallingDown, not block)
+        H.setStateEnabled(hum, H.stFallingDown, not block)
     end
 end
 
@@ -2854,7 +3006,7 @@ function H.disableNoFall()
     S.fallHard = false
     S.fallRecentUntil = 0
     if hum then
-        pcall(U.humSetStateEnabled, hum, Enum.HumanoidStateType.FallingDown, true)
+        H.setStateEnabled(hum, H.stFallingDown, true)
     end
 end
 
@@ -2928,8 +3080,8 @@ function H.noFallTick(now)
         -- If the engine already entered FallingDown in the same frame as the
         -- landing tick, stand the character back up while the block is active.
         local okState, state = pcall(U.humGetState, hum)
-        if okState and state == Enum.HumanoidStateType.FallingDown then
-            pcall(U.humSetState, hum, Enum.HumanoidStateType.GettingUp)
+        if okState and state ~= nil and state == H.stFallingDown then
+            H.setState(hum, H.stGettingUp)
         end
     end
 end
@@ -3141,7 +3293,7 @@ local function getCRC()
         -- Matcha: getgc's cached scan fills this in. Keeping the call here
         -- means the controller is still discovered even after the packet
         -- layer stopped retrying (packets found, entity map not yet).
-        if type(getgc) == "function" then
+        if IS_MATCHA and type(getgc) == "function" then
             local found = gcDiscover()
             if found and found.crc then S.crc = found.crc end
         end
@@ -3559,27 +3711,29 @@ local function initPackets()
 
     if CAN_REQUIRE_INSTANCES then
         pcall(tryRequireNative)
-    else
+    elseif IS_MATCHA then
         pcall(tryGCNative)
     end
     -- If require was blocked or the modules were not in ReplicatedStorage,
-    -- the object heap is still worth a try (this is the primary path on
-    -- Matcha).
-    if type(getgc) == "function" and (not S.packets or not S.styles) then
+    -- the object heap is still worth a try on Matcha.
+    if IS_MATCHA and type(getgc) == "function" and (not S.packets or not S.styles) then
         pcall(tryGCNative)
     end
 
     local ready = hookPackets()
-    if not ready and not CAN_REQUIRE_INSTANCES and type(getgc) ~= "function" then
+    if not ready and not CAN_REQUIRE_INSTANCES
+        and (not IS_MATCHA or type(getgc) ~= "function") then
         S.packetDisabled = true
     end
     return ready
 end
 
 task.spawn(function()
-    if not CAN_REQUIRE_INSTANCES then
-        log("packet require disabled on " .. tostring(executorName or "this executor")
+    if IS_MATCHA then
+        log("packet require disabled on " .. tostring(executorName or "Matcha")
             .. " - trying getgc")
+    elseif not CAN_REQUIRE_INSTANCES then
+        log("packet require unavailable - dodge uses animation timing")
     end
     -- Yield once so a late ReplicatedStorage cannot stall the main script
     -- (tab creation and the frame loops) behind WaitForChild.
@@ -3594,12 +3748,16 @@ task.spawn(function()
     if not S.packetReady then
         log("game modules not found - dodge uses animation timing")
     end
-    -- Pre-warm the controller module; packet callbacks can arrive at any
-    -- time and should not pay for the first lookup.
-    for _ = 1, 20 do
-        if getCRC() then break end
-        if S.gcScans and S.gcScans >= 6 and not S.crc then break end
-        task.wait(0.5)
+    -- Pre-warm the controller module only when a packet feature is on.
+    -- Packet callbacks can arrive at any time and should not pay for the
+    -- first lookup, but with both toggles off there is no need to scan.
+    if CONFIG.packetDodge or CONFIG.antiGrab then
+        for _ = 1, 20 do
+            if S.cleaned then break end
+            if getCRC() then break end
+            if S.gcScans and S.gcScans >= 6 and not S.crc then break end
+            task.wait(0.5)
+        end
     end
 end)
 
@@ -3711,15 +3869,19 @@ local function drawThreat()
         return
     end
     local okScreen, sp, on = pcall(WorldToScreen, pos)
-    if not okScreen or not on or type(sp) ~= "table" then
+    -- Matcha's WorldToScreen returns a Vector2 (userdata), not a table, so
+    -- read X/Y through pcall instead of rejecting anything non-table.
+    if not okScreen or not on or sp == nil then
         hideThreat()
         return
     end
+    local okX, sx = pcall(U.fieldGet, sp, "X")
+    local okY, sy = pcall(U.fieldGet, sp, "Y")
     -- NaN/inf screen coordinates can hard-crash some executors' Drawing API.
-    if type(sp.X) ~= "number" or type(sp.Y) ~= "number"
-        or sp.X ~= sp.X or sp.Y ~= sp.Y
-        or sp.X == math.huge or sp.X == -math.huge
-        or sp.Y == math.huge or sp.Y == -math.huge then
+    if not okX or not okY or type(sx) ~= "number" or type(sy) ~= "number"
+        or sx ~= sx or sy ~= sy
+        or sx == math.huge or sx == -math.huge
+        or sy == math.huge or sy == -math.huge then
         hideThreat()
         return
     end
@@ -3735,7 +3897,7 @@ local function drawThreat()
     local thickness = armed and 3 or 2
 
     local key = string.format("%d|%d|%d|%s|%s|%s|%.3f,%.3f,%.3f|%.3f|%s|%d",
-        math.floor(sp.X), math.floor(sp.Y), math.floor(size),
+        math.floor(sx), math.floor(sy), math.floor(size),
         nearest.name or "?", tostring(inRange), tostring(armed),
         color.R, color.G, color.B, S.espAlpha,
         tostring(CONFIG.showName), thickness)
@@ -3743,7 +3905,7 @@ local function drawThreat()
     if key ~= lastThreatKey then
         lastThreatKey = key
 
-        box.Position = Vector2.new(sp.X - size / 2, sp.Y - size / 2)
+        box.Position = Vector2.new(sx - size / 2, sy - size / 2)
         box.Size = Vector2.new(size, size)
         box.Color = color
         box.Thickness = thickness
@@ -3752,7 +3914,7 @@ local function drawThreat()
 
         if CONFIG.showName then
             text.Text = string.format("%s [%.0f]%s", nearest.name or "?", dist, armed and " *" or "")
-            text.Position = Vector2.new(sp.X - size / 2, sp.Y - size / 2 - 18)
+            text.Position = Vector2.new(sx - size / 2, sy - size / 2 - 18)
             text.Color = color
             text.Transparency = 1 - S.espAlpha
             text.Visible = true
@@ -3801,7 +3963,15 @@ local function readWidgets()
     CONFIG.fixedKey = getValue("fitd_fixed", DEFAULTS.fixedKey) == true
 
     local key = getValue("fitd_key", DEFAULTS.key)
-    CONFIG.customKey = key == 0 and VK.q or key == 1 and VK.e or VK.f
+    -- Accept both the combo index Matcha stores and a key name from older or
+    -- hand-edited settings, then map the result to the virtual-key code.
+    if type(key) == "string" then
+        local low = string.lower(key)
+        key = low == "q" and 0 or (low == "e" and 1 or 2)
+    elseif key ~= 0 and key ~= 1 and key ~= 2 then
+        key = DEFAULTS.key
+    end
+    CONFIG.customKey = key == 0 and VK.q or (key == 1 and VK.e or VK.f)
 
     CONFIG.earlyMode = readEarlyMode(getValue("fitd_early", DEFAULTS.early))
 
@@ -4121,9 +4291,40 @@ end
 -- Matcha tab
 -- ---------------------------------------------------------------------------
 
-pcall(function()
-    UI.RemoveTab(TAB_NAME)
-end)
+pcall(U.uiRemoveTab)
+
+-- Matcha re-runs the tab callback every frame. These named callbacks are
+-- created once so buttons and color pickers do not allocate a fresh closure
+-- on every menu render.
+function U.testDodgeClick()
+    -- Explicit button press: allow it even without a weapon out.
+    dodgeNow("test", nil, true, true, nil, true)
+end
+
+function U.espColorPicked(color, alpha)
+    S.espColor = color
+    S.espAlpha = math.clamp(alpha or 1, 0, 1)
+end
+
+function U.hudColorPicked(color, alpha)
+    S.hudColor = color
+    S.hudAlpha = math.clamp(alpha or 1, 0, 1)
+end
+
+function U.unloadNow()
+    if S.cleanup then S.cleanup() end
+end
+
+function U.unloadClick()
+    if type(task) == "table" and type(task.spawn) == "function" then
+        task.spawn(function()
+            if type(task.wait) == "function" then task.wait(0.1) end
+            U.unloadNow()
+        end)
+    else
+        U.unloadNow()
+    end
+end
 
 local function buildTab(tab)
     local dodge = tab:Section("Auto Dodge", "Left")
@@ -4155,13 +4356,12 @@ local function buildTab(tab)
     dodge:Toggle("fitd_packet", "Packet Dodge", DEFAULTS.packet)
     if CAN_REQUIRE_INSTANCES then
         dodge:Tip("Reads the game's swing packets and style hit windows")
-    else
+    elseif IS_MATCHA then
         dodge:Tip("Searches the game's own packet tables with getgc")
+    else
+        dodge:Tip("Packet hooks unavailable here - animation timing is used")
     end
-    dodge:Button("Test Dodge Key", function()
-        -- Explicit button press: allow it even without a weapon out.
-        dodgeNow("test", nil, true, true, nil, true)
-    end)
+    dodge:Button("Test Dodge Key", U.testDodgeClick)
 
     local defense = tab:Section("Defense", "Left")
     defense:Toggle("fitd_grab", "Anti Grab", DEFAULTS.antiGrab)
@@ -4180,27 +4380,16 @@ local function buildTab(tab)
     esp:Toggle("fitd_esp", "Threat ESP", DEFAULTS.esp)
     esp:ColorPicker("fitd_esp_col",
         DEFAULTS.espColor[1], DEFAULTS.espColor[2], DEFAULTS.espColor[3], DEFAULTS.espColor[4],
-        function(color, alpha)
-            S.espColor = color
-            S.espAlpha = math.clamp(alpha or 1, 0, 1)
-        end)
+        U.espColorPicked)
     esp:Toggle("fitd_esp_name", "ESP Name", DEFAULTS.espName)
     esp:Toggle("fitd_hud", "Status HUD", DEFAULTS.hud)
     esp:ColorPicker("fitd_hud_col",
         DEFAULTS.hudColor[1], DEFAULTS.hudColor[2], DEFAULTS.hudColor[3], DEFAULTS.hudColor[4],
-        function(color, alpha)
-            S.hudColor = color
-            S.hudAlpha = math.clamp(alpha or 1, 0, 1)
-        end)
+        U.hudColorPicked)
     esp:Spacing()
     esp:Button("Panic - Stop & Release Keys", panic)
     esp:Button("Reset Settings", resetSettings)
-    esp:Button("Unload Script", function()
-        task.spawn(function()
-            task.wait(0.1)
-            if S.cleanup then S.cleanup() end
-        end)
-    end)
+    esp:Button("Unload Script", U.unloadClick)
     esp:Spacing()
     esp:Text("F6 panics. * = armed threat. Left / right / back dodge keys: Q / E / F.")
 
@@ -4237,7 +4426,7 @@ local function buildTab(tab)
     end
 end
 
-local tabOK, tabErr = pcall(UI.AddTab, TAB_NAME, function(tab)
+local tabOK, tabErr = pcall(U.uiAddTab, function(tab)
     -- Matcha runs this callback every frame inside its own render loop. A
     -- widget error escaping from here would unwind into the menu renderer,
     -- so keep the whole build inside pcall.
@@ -4265,14 +4454,14 @@ elseif type(notify) == "function" then
     pcall(notify, "ty for using my script")
 end
 
-S.connections[#S.connections + 1] = RunService.RenderStepped:Connect(function(dt)
+function U.onRenderStep(dt)
     local ok, err = pcall(drawFrame, dt)
     if not ok then
         logThrottled("draw error: " .. tostring(err))
     end
-end)
+end
 
-S.connections[#S.connections + 1] = RunService.Heartbeat:Connect(function()
+function U.onHeartbeat()
     local now = tick()
     local ok, err = pcall(logicTick, now)
     if not ok then
@@ -4282,7 +4471,23 @@ S.connections[#S.connections + 1] = RunService.Heartbeat:Connect(function()
     if not ok2 then
         logThrottled("physics error: " .. tostring(err2))
     end
-end)
+end
+
+do
+    local renderOK, renderErr = U.connectSignal(RunService, "RenderStepped", U.onRenderStep)
+    if not renderOK then
+        log("RenderStepped unavailable (" .. tostring(renderErr) .. ") - drawing on Heartbeat")
+        renderOK = U.connectSignal(RunService, "Heartbeat", U.onRenderStep)
+    end
+    local beatOK, beatErr = U.connectSignal(RunService, "Heartbeat", U.onHeartbeat)
+    if not beatOK then
+        log("Heartbeat unavailable (" .. tostring(beatErr) .. ") - logic on RenderStepped")
+        beatOK = U.connectSignal(RunService, "RenderStepped", U.onHeartbeat)
+    end
+    if not renderOK and not beatOK then
+        log("no frame signal available - tab loaded but loops are not running")
+    end
+end
 
 S.cleanup = function()
     S.cleaned = true
@@ -4340,9 +4545,7 @@ S.cleanup = function()
     S.aimTarget = nil
     H.disableNoFall()
 
-    pcall(function()
-        UI.RemoveTab(TAB_NAME)
-    end)
+    pcall(U.uiRemoveTab)
 
     for _, d in ipairs(Overlay.drawings) do
         pcall(function() d.Visible = false end)
